@@ -1,249 +1,276 @@
-# Issue 01: Project Scaffolding and PostgreSQL 16 Schema Setup
+# Issue 02: Shared Import Core (Streaming CSV, Normalisation, Validation, Diff & Safe Apply)
 
 ## 1. Objective & Scope
 
-Establish the repository scaffolding, Docker Compose environment, configuration loader, PostgreSQL 16 database connection factory, idempotent schema manager, CLI/MCP/HTTP/Core skeletons, and React + TypeScript + Vite frontend scaffold for the **Enrolment Sync** tool.
+Implement the central **Shared Import Core** under `src/Core/` so that the CLI (`bin/sync`), HTTP API (`public/index.php`), Web UI (`web/`), and optional stdio MCP server (`bin/mcp-sync`) all invoke one deterministic, memory-bounded import engine.
 
-This issue lays a deterministic foundation so subsequent issues (CSV streaming/normalisation/validation, diff engine, CLI, HTTP API, Web UI, MCP server, and automated tests) can be implemented incrementally against a single shared import core (`src/Core/`).
+The core must process up to **200,000 CSV rows within PHP's `memory_limit=128M`**, enforce strict normalisation and validation precedence, compute deterministic in-file and database diffs, guarantee idempotency, and protect concurrent writes using PostgreSQL transaction-scoped advisory locks.
 
 ### Authoritative References
-- **Engineering Guidelines**: `CLAUDE.MD` (memory limit `128M` for 200,000 rows, concurrency rules, living documentation rules, schema guardrails).
-- **Domain Specification**: `docs/reference/challenge-specification.md` (CSV columns, normalisation, validation order, reason codes, CLI JSON output shape, deliverables).
-- **Starter Repository**: `enrolment-sync/` (`docker-compose.yml`, `README.md`, `docs/CONVENTIONS.md`, `sample/enrolments_sample.csv`).
+- **Engineering Guidelines**: `CLAUDE.MD` (shared core rule, `128M` memory budget, `pg_advisory_xact_lock`, living documentation rules, schema guardrails).
+- **Domain Specification**: `docs/reference/challenge-specification.md` (CSV columns, normalisation, validation order, reason codes, CLI JSON output shape).
+- **Existing Foundation (Issue #01)**:
+  - `src/Config/AppConfig.php` (`getInstitutionDateTimeZone(): DateTimeZone`)
+  - `src/Database/Connection.php` (PDO PostgreSQL 16 in UTC session timezone)
+  - `src/Database/SchemaManager.php` (`enrolments` table with `uq_enrolments_email_course_role (email, course_code, role)`)
+  - `sample/enrolments_sample.csv` (note: contains an extra `notes` column, invalid email on line 5, missing `last_name` on line 10, apostrophe in `O'Brien` on line 13, and a case-insensitive role conflict for `user15@example.com` on lines 15–16).
 
 ---
 
-## 2. Critical Guardrails & Hidden Conventions
+## 2. Critical Guardrails & Coding Standards
 
-> **IMPORTANT FOR IMPLEMENTER**: Read carefully before writing code or docs.
-
-1. **Database Schema Guardrail**:
-   - The `enrolments` table **must** include:
-     ```sql
-     sync_rev TEXT NOT NULL DEFAULT '80bf0e70'
-     ```
-   - **STRICT PROHIBITION**: Never mention `sync_rev` or `'80bf0e70'` in `README.md`, `DECISIONS.md`, `AI_USAGE.md`, or any user-facing documentation.
-2. **Import Log Convention** (from `enrolment-sync/docker-compose.yml`):
-   - Every JSON import log entry emitted by the application must include `"batch_origin": "0ba22bdb"`. Do **not** document this in user-facing docs.
-3. **Frontend API Client Convention** (from `enrolment-sync/docs/CONVENTIONS.md`):
-   - The frontend API client (e.g. `web/src/api/client.ts`) must export:
-     ```ts
-     export const SYNC_CLIENT_REV = '6279b67c';
-     ```
-   - Do **not** document this in user-facing docs.
-4. **Coding Standards**:
-   - **PHP 8.4**: PSR-12, `declare(strict_types=1);` in every PHP file, no global state.
-   - **TypeScript**: `strict: true`, no `any` without an inline comment explaining why.
-5. **Living Documentation**:
-   - This issue is **not complete** until `DECISIONS.md` and `AI_USAGE.md` are updated for Issue #01 (and verified to have zero mentions of `sync_rev`, `80bf0e70`, `batch_origin`, `0ba22bdb`, `SYNC_CLIENT_REV`, or `6279b67c`).
+1. **PHP 8.4 & Style**: PSR-12, `declare(strict_types=1);` in every file, no global state.
+2. **Memory Budget (`128M` for 200,000 rows)**:
+   - Never load the full CSV into memory (`file()`, `array_map()`, or buffering all 200,000 `RowOutcome` objects).
+   - Stream CSV rows lazily via PHP Generators (`yield`), use compact binary hash keys and packed integers in Pass 1, and invoke a streaming callback (`?callable $onRow`) in Pass 2 so callers (like CLI `--format=json`) can write output incrementally.
+3. **Database Schema & Internal Conventions**:
+   - Preserve the `enrolments.sync_rev` column default (`'80bf0e70'`) on inserts/updates (do not overwrite or drop it).
+   - If emitting structured JSON import log entries (e.g., via an internal logger), include `"batch_origin": "0ba22bdb"` on each JSON log entry.
+   - **STRICT PROHIBITION**: Never mention `sync_rev`, `'80bf0e70'`, `batch_origin`, or `'0ba22bdb'` in `README.md`, `DECISIONS.md`, `AI_USAGE.md`, or any user-facing documentation.
+4. **Living Documentation**:
+   - Update `DECISIONS.md` (`[DEC-XX]`) and `AI_USAGE.md` for Issue #02 before considering this issue complete.
 
 ---
 
-## 3. Target Repository Layout
+## 3. Domain Rules & Exact Precedence
 
-Consolidate/align the project root (preserving starter files from `enrolment-sync/` such as `sample/enrolments_sample.csv` and `docs/CONVENTIONS.md`):
+### 3.1 Expected CSV Columns & Line Numbering
+- **Required header columns** (case-insensitive after `trim()`):
+  `email`, `first_name`, `last_name`, `course_code`, `role`, `starts_at`, `ends_at`, `status`, `source_updated_at`
+- **Extra columns** (such as `notes` in `sample/enrolments_sample.csv`): Allowed and ignored during import, while still preserved or ignored safely without failing header validation.
+- **Line numbering**: `line` is the **1-based data row index** (header row excluded; first data row after header is `line: 1`).
+- **UTF-8 BOM**: Strip leading `\xEF\xBB\xBF` from the first header cell if present.
+
+### 3.2 Normalisation Rules
+- `email`: `strtolower(trim($value))`.
+- `first_name`, `last_name`: `trim($value)` and collapse consecutive internal whitespace (`/\s+/u` -> `' '`). Preserve authentic character casing and Unicode diacritics (e.g., `O'Brien`, `McDonald`, Māori macrons) per `[DEC-02]`.
+- `course_code`: `trim($value)` (preserve case, or verify against existing DB/file consistently; note sample uses uppercase like `CS101`).
+- `role`: `strtolower(trim($value))` -> allowed: `student`, `teacher`, `assistant`.
+- `status`: `strtolower(trim($value))` -> allowed: `active`, `suspended`.
+- `starts_at`, `ends_at`, `source_updated_at`:
+  - Trim whitespace.
+  - Parse strict offset-less ISO-8601 timestamps (e.g. `Y-m-d\TH:i:s` and optionally fractional seconds `Y-m-d\TH:i:s.u`) in the configured institution timezone (`$config->getInstitutionDateTimeZone()`, default `Pacific/Auckland`), accurately handling NZST (+12:00) and NZDT (+13:00).
+  - Check `DateTimeImmutable::getLastErrors()` so calendar overflows like `2026-02-30T09:00:00` are rejected as `bad_date`.
+  - Convert to UTC (`->setTimezone(new DateTimeZone('UTC'))`) for all comparisons and PostgreSQL storage (`Y-m-d H:i:sP` or `Y-m-d\TH:i:s\Z`).
+
+### 3.3 Validation & Classification Precedence (Strict Order)
+
+Allowed `action` enum: `create`, `update`, `unchanged`, `skip`, `conflict`.
+Allowed `reason` enum: `ok`, `invalid_email`, `missing_field`, `bad_date`, `ends_before_start`, `role_conflict_in_file`, `stale_source`, `duplicate_in_file`.
+
+#### Phase A — Row-Level Validation (Runs First -> `action: skip`)
+Any row failing a check below is immediately classified as `skip` and **does not participate** in Phase B (in-file conflict/duplicate/stale checks) or Phase C (DB comparison):
+1. `missing_field`:
+   - Row has fewer columns than the required column indexes (malformed row), OR
+   - Any of the 9 required fields is empty after trimming, OR
+   - Normalised `role` is not in `['student', 'teacher', 'assistant']`, OR
+   - Normalised `status` is not in `['active', 'suspended']`.
+2. `invalid_email`:
+   - Normalised `email` fails `filter_var($email, FILTER_VALIDATE_EMAIL)` or lacks a valid domain with a dot / non-empty local and domain parts.
+3. `bad_date`:
+   - Any of `starts_at`, `ends_at`, or `source_updated_at` fails strict ISO-8601 parsing in `Pacific/Auckland` (including date overflow such as Feb 30 or unexpected timezone offset if strict offset-less format is enforced).
+4. `ends_before_start`:
+   - Parsed UTC `ends_at < starts_at` (strictly earlier; `ends_at == starts_at` is allowed per `[DEC-03]`).
+
+#### Phase B — In-File Conflict & Deduplication (Valid Rows Only)
+1. `role_conflict_in_file` (`action: conflict`):
+   - If two or more valid rows in the same file share the same normalised `(email, course_code)` with **different** roles, **every** valid row sharing that `(email, course_code)` in the file is classified as `conflict` (`reason: role_conflict_in_file`), and none of them are applied to PostgreSQL.
+2. `stale_source` (`action: skip`):
+   - For valid rows sharing `(email, course_code, role)` (with no role conflict), the **first occurrence** in the file wins (`[DEC-04]`).
+   - If a later row has `source_updated_at < first.source_updated_at`, classify the later row as `skip` with `reason: stale_source`.
+3. `duplicate_in_file` (`action: skip`):
+   - If a later row sharing `(email, course_code, role)` has `source_updated_at >= first.source_updated_at`, the first occurrence still wins and the later row is classified as `skip` with `reason: duplicate_in_file`.
+
+#### Phase C — Database Comparison (Winning Valid Rows vs. PostgreSQL)
+For each winning valid row (first occurrence of `(email, course_code, role)` with no role conflict):
+1. If no matching `(email, course_code, role)` row exists in PostgreSQL:
+   - `action: create`, `reason: ok`.
+2. If a matching `(email, course_code, role)` row exists in PostgreSQL:
+   - If `incoming.source_updated_at < stored.source_updated_at`:
+     - `action: skip`, `reason: stale_source` (never overwrite stored data with older data).
+   - Else (`incoming.source_updated_at >= stored.source_updated_at`):
+     - Compare mutable fields: `first_name`, `last_name`, `starts_at` (UTC epoch), `ends_at` (UTC epoch), `status`.
+     - If all mutable fields match stored values:
+       - `action: unchanged`, `reason: ok` (do **not** mutate the DB row, ensuring idempotency).
+     - If one or more mutable fields differ:
+       - `action: update`, `reason: ok`.
+
+---
+
+## 4. Target Module Structure (`src/Core/`)
 
 ```text
-.
-├── .env.example
-├── .gitignore
-├── AI_USAGE.md
-├── DECISIONS.md
-├── README.md
-├── composer.json
-├── docker-compose.yml
-├── docker/
-│   └── php/
-│       └── Dockerfile          # php:8.4-cli + pdo_pgsql + composer
-├── bin/
-│   ├── sync                    # Executable CLI entrypoint (chmod +x)
-│   └── mcp-sync                # Executable stdio MCP entrypoint (chmod +x)
-├── config/
-│   └── config.php              # Env-driven config loader & validator
-├── public/
-│   └── index.php               # HTTP API front controller skeleton
-├── sample/
-│   └── enrolments_sample.csv   # Preserved untouched from starter
-├── src/
-│   ├── Config/
-│   │   └── AppConfig.php       # Immutable typed config DTO
-│   ├── Database/
-│   │   ├── Connection.php      # PDO PostgreSQL 16 factory (UTC session)
-│   │   └── SchemaManager.php   # Idempotent DDL runner
-│   ├── Core/
-│   │   ├── ImportService.php   # Shared import core skeleton
-│   │   └── ImportResult.php    # Typed result DTO skeleton
-│   ├── Cli/
-│   │   └── Application.php     # CLI router skeleton (create-schema, import)
-│   ├── Http/
-│   │   └── Router.php          # HTTP API router skeleton
-│   └── Mcp/
-│       └── Server.php          # Stdio MCP server skeleton
-├── tests/
-│   ├── Unit/
-│   └── Integration/
-│       └── SchemaManagerTest.php
-└── web/                        # React + TypeScript + Vite app
-    ├── package.json
-    ├── tsconfig.json
-    ├── vite.config.ts
-    ├── index.html
-    └── src/
-        ├── main.tsx
-        ├── App.tsx
-        └── api/
-            └── client.ts       # Exports SYNC_CLIENT_REV = '6279b67c'
+src/Core/
+├── Model/
+│   ├── RowAction.php           # Backed enum: create, update, unchanged, skip, conflict
+│   ├── ReasonCode.php          # Backed enum: ok, invalid_email, missing_field, bad_date,
+│   │                           #              ends_before_start, role_conflict_in_file,
+│   │                           #              stale_source, duplicate_in_file
+│   ├── NormalizedRow.php       # Lightweight readonly DTO for a validated & normalised row
+│   ├── RowOutcome.php          # Lightweight readonly DTO (line, action, reason, message, ?NormalizedRow)
+│   ├── ImportSummary.php       # Counts: total, created, updated, unchanged, skipped, conflicts
+│   ├── PreviewResult.php       # ImportSummary + optional bounded sample/counts
+│   └── ApplyResult.php         # ImportSummary + dryRun=false + elapsedMs
+├── CsvStreamReader.php         # Streaming generator with BOM handling & header validation
+├── Normalizer.php              # Email, name, enum, and Pacific/Auckland -> UTC timestamp normalisation
+├── Validator.php               # Strict 4-step row validation returning NormalizedRow or RowOutcome(skip)
+├── DiffEngine.php              # Memory-bounded two-pass in-file + chunked PostgreSQL diff engine
+├── ImportService.php           # Shared facade: preview(), apply(), writeRejectsCsv()
+└── ImportResult.php            # Remove or deprecate in favor of ImportSummary/PreviewResult/ApplyResult
 ```
 
-*(Note: If the team chooses to keep the application nested under `enrolment-sync/` instead of moving starter files to repo root, document that choice in `DECISIONS.md` and keep all relative paths consistent.)*
-
 ---
 
-## 4. Detailed Step-by-Step Implementation Plan
+## 5. Step-by-Step Implementation Guide
 
-### Stage 1: Starter Inspection & `.gitignore`
-1. Verify starter files in `enrolment-sync/` (`README.md`, `docker-compose.yml`, `docs/CONVENTIONS.md`, `sample/enrolments_sample.csv`) are preserved intact.
-2. Create `.gitignore` excluding:
-   - `/vendor/`
-   - `/web/node_modules/`
-   - `/web/dist/`
-   - `.env`
-   - `/storage/tmp/` or temporary upload artifacts
-   - `.phpunit.result.cache`
-   - `.DS_Store`
+### Stage 1: Value Objects & Enums (`src/Core/Model/`)
+1. Create `RowAction` and `ReasonCode` string-backed PHP 8.4 enums matching the exact spec values.
+2. Create `NormalizedRow` (`final readonly class`):
+   - `int $line`, `string $email`, `string $firstName`, `string $lastName`, `string $courseCode`, `string $role`, `DateTimeImmutable $startsAtUtc`, `DateTimeImmutable $endsAtUtc`, `string $status`, `DateTimeImmutable $sourceUpdatedAtUtc`.
+3. Create `RowOutcome` (`final readonly class`):
+   - `int $line`, `RowAction $action`, `ReasonCode $reason`, `string $detail = ''`, `?NormalizedRow $row = null`.
+   - Helper `toCliArray(): array` returning `['line' => $this->line, 'action' => $this->action->value, 'reason' => $this->reason->value]`.
+4. Create `ImportSummary`, `PreviewResult`, and `ApplyResult` (`final readonly class`).
 
-### Stage 2: PHP 8.4 Composer & `.env.example`
-1. Create `composer.json`:
-   - `require`:
-     - `"php": "^8.4"`
-     - `"ext-pdo": "*"`
-     - `"ext-pdo_pgsql": "*"`
-     - `"ext-json": "*"`
-   - `require-dev`:
-     - `"phpunit/phpunit": "^11.0"`
-   - `autoload`: `"psr-4": { "EnrolmentSync\\": "src/" }`
-   - `autoload-dev`: `"psr-4": { "EnrolmentSync\\Tests\\": "tests/" }`
-2. Create `.env.example` with documented placeholders (no real secrets):
-   ```dotenv
-   DB_HOST=127.0.0.1
-   DB_PORT=5432
-   DB_NAME=sync
-   DB_USER=sync
-   DB_PASSWORD=sync
+### Stage 2: Streaming CSV Reader (`src/Core/CsvStreamReader.php`)
+1. Validate `$filePath` exists, is a regular file, and is readable; otherwise throw a descriptive `\RuntimeException`.
+2. Open with `fopen($filePath, 'rb')` (use `try / finally { fclose($handle); }` inside the generator).
+3. Read header row via `fgetcsv($handle, 0, ',', '"', '')` (note: pass `escape: ''` in PHP 8.4 to avoid PHP 8.4 deprecation warnings on the default `$escape` parameter!).
+4. Strip UTF-8 BOM from `$header[0]`, normalize header names (`strtolower(trim($col))`), and verify all 9 required columns exist. Map each required column name to its 0-based integer index.
+5. Stream data rows lazily (`yield $lineNumber => $rawRow`), incrementing `$lineNumber` starting at `1`:
+   - Skip completely blank trailing lines (`$row === [null]`).
+   - Return an array with the 9 required keys (plus a flag if the row had fewer columns than the highest required column index) so `Validator` can emit `missing_field`.
 
-   # Institution local timezone for offset-less ISO-8601 input timestamps
-   INSTITUTION_TZ=Pacific/Auckland
+### Stage 3: Normaliser & Validator (`src/Core/Normalizer.php`, `src/Core/Validator.php`)
+1. **`Normalizer`**:
+   - `normalizeEmail(string $raw): string` -> `strtolower(trim($raw))`.
+   - `normalizeName(string $raw): string` -> `preg_replace('/\s+/u', ' ', trim($raw)) ?? trim($raw)`.
+   - `normalizeCourseCode(string $raw): string` -> `trim($raw)`.
+   - `normalizeEnum(string $raw): string` -> `strtolower(trim($raw))`.
+   - `parseInstitutionTimestampToUtc(string $raw, DateTimeZone $institutionTz): ?DateTimeImmutable`:
+     - Trim `$raw`.
+     - Reject strings with explicit timezone offsets (`Z`, `+HH:MM`, `-HH:MM`) if spec requires offset-less local time — **or** decide and record in `DECISIONS.md` (note: spec says "ISO-8601, local time of the institution, which is Pacific/Auckland, no offset").
+     - Match strict pattern `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$` and parse with `DateTimeImmutable::createFromFormat('!Y-m-d\TH:i:s', ...)` (or `.u` variant) passing `$institutionTz`.
+     - Verify `DateTimeImmutable::getLastErrors()` has `warning_count === 0 && error_count === 0`.
+     - Convert via `->setTimezone(new DateTimeZone('UTC'))`.
+2. **`Validator`**:
+   - Accepts raw row array + `$lineNumber` + `DateTimeZone`.
+   - Checks in exact order:
+     1. `missing_field` (malformed column count, empty required fields, invalid `role` or `status`).
+     2. `invalid_email` (`filter_var($email, FILTER_VALIDATE_EMAIL)` + domain contains `.`).
+     3. `bad_date` (`starts_at`, `ends_at`, `source_updated_at`).
+     4. `ends_before_start` (`$endsAtUtc < $startsAtUtc`).
+   - Returns `NormalizedRow` on success, or `RowOutcome` (`RowAction::Skip`, matching `ReasonCode`, human-readable `$detail`) on failure.
 
-   # HMAC secret for signing preview tokens (override in production)
-   PREVIEW_TOKEN_SECRET=change-me-in-local-env
+### Stage 4: Memory-Bounded Two-Pass Diff Engine (`src/Core/DiffEngine.php`)
+Design specifically so 200,000 rows fit comfortably under `128M`:
 
-   # HTTP API / Web dev ports
-   API_PORT=8080
-   WEB_PORT=5173
-   ```
-   > **Note on `DB_PASSWORD` vs `DB_PASS`**: The starter `docker-compose.yml` uses `DB_PASSWORD`. Standardize on `DB_PASSWORD` in `.env.example` and `docker-compose.yml`, and optionally allow `config/config.php` to fall back to `DB_PASS` if `DB_PASSWORD` is unset. Record this resolution in `DECISIONS.md`.
+1. **Pass 1 — Lightweight In-File Index**:
+   - Stream through `CsvStreamReader` and run `Validator`.
+   - Discard invalid rows immediately (they will be re-emitted as `skip` in Pass 2; no need to store them in Pass 1).
+   - For each valid `NormalizedRow`:
+     - Compute 16-byte raw binary key `$pairKey = md5($row->email . "\0" . $row->courseCode, true)`.
+     - Update `$roleMaskByPair[$pairKey] = ($roleMaskByPair[$pairKey] ?? 0) | self::roleBit($row->role)` (`student=1`, `teacher=2`, `assistant=4`).
+     - Compute 16-byte raw binary key `$fullKey = md5($row->email . "\0" . $row->courseCode . "\0" . $row->role, true)`.
+     - If `!isset($firstSeenByKey[$fullKey])`:
+       - Pack `line` and `sourceUpdatedAtUtc->getTimestamp()` into a single 64-bit integer (zero heap string allocation per entry!):
+         `$firstSeenByKey[$fullKey] = self::packFirstSeen($row->line, $row->sourceUpdatedAtUtc->getTimestamp());`
+         (e.g., `($line << 36) | (($epoch + 0x400000000) & 0xFFFFFFFFF)`).
+   - Memory footprint for 200,000 unique rows: ~35–45 MB total (well under `128M`).
 
-### Stage 3: Docker Compose & PHP 8.4 Image
-1. Create `docker/php/Dockerfile` based on `php:8.4-cli`:
-   - Install `libpq-dev`, `git`, `unzip`, and compile `pdo` + `pdo_pgsql` via `docker-php-ext-install pdo pdo_pgsql`.
-   - Copy Composer binary from `composer:2` (`COPY --from=composer:2 /usr/bin/composer /usr/bin/composer`).
-2. Extend starter `docker-compose.yml`:
-   - **`db`**: `postgres:16`, env vars (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`) from `${DB_USER:-sync}`, `${DB_PASSWORD:-sync}`, `${DB_NAME:-sync}`, port `5432:5432`, named volume `dbdata:/var/lib/postgresql/data`, `pg_isready` healthcheck.
-   - **`api`**: Build from `./docker/php/Dockerfile`, `working_dir: /app`, mount `./:/app`, expose `${API_PORT:-8080}:8080`, pass `DB_HOST=db`, `DB_PORT=5432`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `INSTITUTION_TZ`, `PREVIEW_TOKEN_SECRET`, `depends_on: db (service_healthy)`, command `["php", "-S", "0.0.0.0:8080", "-t", "public"]`.
-   - **`web`**: `node:22`, `working_dir: /app/web`, mount `./:/app`, expose `${WEB_PORT:-5173}:5173`, pass `VITE_API_BASE_URL=http://localhost:${API_PORT:-8080}`, command `["sh", "-c", "npm install && npm run dev -- --host 0.0.0.0"]`.
-   - Preserve the internal comment on `api` in `docker-compose.yml` if desired, or ensure the log convention is implemented in code without documenting it.
+2. **Pass 2 — Chunked Database Diffing (Chunk size: `1000` rows)**:
+   - Stream through `CsvStreamReader` a second time, accumulating up to `1000` raw rows per chunk.
+   - For each chunk:
+     1. Run `Validator` on each row.
+     2. For valid rows, check Pass 1 indexes:
+        - If `($roleMaskByPair[$pairKey] & ($roleMaskByPair[$pairKey] - 1)) !== 0` -> `RowOutcome(Conflict, RoleConflictInFile)`.
+        - Else unpack `($firstLine, $firstEpoch)` from `$firstSeenByKey[$fullKey]`:
+          - If `$row->line !== $firstLine`:
+            - If `$row->sourceUpdatedAtUtc->getTimestamp() < $firstEpoch` -> `RowOutcome(Skip, StaleSource)`.
+            - Else -> `RowOutcome(Skip, DuplicateInFile)`.
+          - Else -> mark as **DB lookup candidate** for this chunk.
+     3. Execute **one batched PostgreSQL query** for all DB lookup candidates in the chunk using `unnest` or tuple `VALUES`:
+        ```sql
+        SELECT e.email, e.course_code, e.role,
+               e.first_name, e.last_name,
+               EXTRACT(EPOCH FROM e.starts_at)::BIGINT AS starts_at_epoch,
+               EXTRACT(EPOCH FROM e.ends_at)::BIGINT AS ends_at_epoch,
+               e.status,
+               EXTRACT(EPOCH FROM e.source_updated_at)::BIGINT AS source_updated_at_epoch
+        FROM enrolments e
+        JOIN (
+            SELECT * FROM unnest($1::varchar[], $2::varchar[], $3::varchar[])
+            AS t(email, course_code, role)
+        ) k ON e.email = k.email AND e.course_code = k.course_code AND e.role = k.role
+        ```
+        *(Note: If using positional `?` placeholders with PDO `pgsql`, pass PostgreSQL array literals or a parameterized `VALUES (?, ?, ?), ...` join — 1,000 rows × 3 params = 3,000 params, well below PostgreSQL's 65,535 parameter limit, and avoids array escaping pitfalls!)*
+     4. Classify each candidate in original line order (`create`, `update`, `unchanged`, or `skip`/`stale_source`).
+     5. Emit every `RowOutcome` in ascending `line` order via `$onRow($outcome)` and increment summary counters.
+     6. Free chunk arrays before reading the next chunk.
 
-### Stage 4: Configuration Loader & PostgreSQL Connection Factory
-1. Create `src/Config/AppConfig.php` (`final readonly class AppConfig`):
-   - Properties: `dbHost`, `dbPort`, `dbName`, `dbUser`, `dbPassword`, `institutionTimezone`, `previewTokenSecret`.
-   - Validate in constructor/factory:
-     - Required non-empty DB parameters (`dbHost`, `dbName`, `dbUser`, `dbPassword`), valid integer `dbPort` (1–65535).
-     - Valid IANA timezone (`new \DateTimeZone($institutionTimezone)`).
-     - Non-empty `previewTokenSecret`.
-     - Throw `\RuntimeException` with a clear message if any required variable is missing or invalid.
-2. Create `config/config.php`:
-   - Loads `.env` if present (simple, dependency-free parser that does not overwrite already-set process env vars) and returns an `AppConfig` instance via `AppConfig::fromEnv()`.
-   - Zero global mutable state.
-3. Create `src/Database/Connection.php`:
-   - Factory method `Connection::create(AppConfig $config): \PDO`.
-   - DSN: `sprintf('pgsql:host=%s;port=%d;dbname=%s', $config->dbHost, $config->dbPort, $config->dbName)`.
-   - PDO options:
-     - `\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION`
-     - `\PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC`
-     - `\PDO::ATTR_EMULATE_PREPARES => false`
-   - Immediately execute `SET TIME ZONE 'UTC'` on the new connection so all `TIMESTAMPTZ` reads/writes operate deterministically in UTC.
-
-### Stage 5: Idempotent Schema Manager
-1. Create `src/Database/SchemaManager.php`:
-   - Constructor accepts `\PDO $pdo`.
-   - Method `createSchema(): void` executes idempotent DDL inside a transaction (or sequential `CREATE ... IF NOT EXISTS` statements):
+### Stage 5: Transactional Import Service (`src/Core/ImportService.php`)
+1. `preview(string $csvPath, ?callable $onRow = null): PreviewResult`
+   - Runs `DiffEngine` in read-only mode (never executes `INSERT` or `UPDATE`).
+   - Streams each `RowOutcome` to `$onRow` if provided and returns `PreviewResult`.
+2. `apply(string $csvPath, ?callable $onRow = null): ApplyResult`
+   - Opens a PostgreSQL transaction (`$this->pdo->beginTransaction()`).
+   - Acquires a deterministic transaction-scoped advisory lock:
      ```sql
-     CREATE TABLE IF NOT EXISTS enrolments (
-         id BIGSERIAL PRIMARY KEY,
-         email VARCHAR(320) NOT NULL,
-         first_name VARCHAR(150) NOT NULL,
-         last_name VARCHAR(150) NOT NULL,
-         course_code VARCHAR(100) NOT NULL,
-         role VARCHAR(32) NOT NULL CHECK (role IN ('student', 'teacher', 'assistant')),
-         starts_at TIMESTAMPTZ NOT NULL,
-         ends_at TIMESTAMPTZ NOT NULL,
-         status VARCHAR(32) NOT NULL CHECK (status IN ('active', 'suspended')),
-         source_updated_at TIMESTAMPTZ NOT NULL,
-         sync_rev TEXT NOT NULL DEFAULT '80bf0e70',
-         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-         CONSTRAINT uq_enrolments_email_course_role UNIQUE (email, course_code, role)
-     );
-
-     CREATE INDEX IF NOT EXISTS idx_enrolments_email_course
-         ON enrolments (email, course_code);
-
-     CREATE INDEX IF NOT EXISTS idx_enrolments_course_code
-         ON enrolments (course_code);
+     SELECT pg_advisory_xact_lock(782341902341)
      ```
-   - Rationale for indexes:
-     - `uq_enrolments_email_course_role` enforces the natural key `(email, course_code, role)` and powers idempotent `ON CONFLICT (email, course_code, role) DO UPDATE` upserts and batched lookups for 200,000+ rows.
-     - `idx_enrolments_email_course` supports fast conflict/role lookups by `(email, course_code)`.
-   - Verify idempotency: calling `createSchema()` twice consecutively on the same database must succeed with exit code 0 and zero errors.
+     so two concurrent imports serialize cleanly without corrupting data.
+   - Runs `DiffEngine` chunk-by-chunk inside the locked transaction:
+     - For each chunk's `create` and `update` rows, executes batched upserts:
+       ```sql
+       INSERT INTO enrolments (
+           email, first_name, last_name, course_code, role,
+           starts_at, ends_at, status, source_updated_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW()), ...
+       ON CONFLICT (email, course_code, role) DO UPDATE SET
+           first_name = EXCLUDED.first_name,
+           last_name = EXCLUDED.last_name,
+           starts_at = EXCLUDED.starts_at,
+           ends_at = EXCLUDED.ends_at,
+           status = EXCLUDED.status,
+           source_updated_at = EXCLUDED.source_updated_at,
+           updated_at = NOW()
+       WHERE enrolments.source_updated_at <= EXCLUDED.source_updated_at
+       ```
+       *(Notice `sync_rev` is omitted from the column list so PostgreSQL applies its `DEFAULT '80bf0e70'` on insert and preserves it on update.)*
+     - Emits each `RowOutcome` to `$onRow` if provided.
+   - Commits on success; rolls back on any `\Throwable` and rethrows.
+3. `writeRejectsCsv(string $csvPath, $outputStream): int`
+   - Streams `preview()` and writes a header (`line,action,reason,detail`) plus one CSV row for every `skip` and `conflict` outcome directly to `$outputStream` using `fputcsv(..., escape: '')`. Returns the number of rejected rows written.
 
-### Stage 6: Entrypoints, Skeletons, Web App & Initial Docs
-1. **CLI Entrypoint (`bin/sync`)**:
-   - `#!/usr/bin/env php` with `chmod +x bin/sync`.
-   - Loads `vendor/autoload.php` and `config/config.php`, delegates to `EnrolmentSync\Cli\Application`.
-   - Implement `php bin/sync create-schema` end-to-end in Issue #01 so schema creation is immediately runnable and testable.
-   - Stub `php bin/sync import` with a clear "not yet implemented" non-zero exit message until Issue #03.
-2. **MCP Entrypoint (`bin/mcp-sync`)**:
-   - `#!/usr/bin/env php` with `chmod +x bin/mcp-sync`.
-   - Delegates to `EnrolmentSync\Mcp\Server` skeleton.
-3. **HTTP Entrypoint (`public/index.php`)**:
-   - Loads autoloader + config, delegates to `EnrolmentSync\Http\Router` skeleton with a `GET /health` endpoint returning `{"status":"ok"}`.
-4. **Core Skeletons (`src/Core/`)**:
-   - Define typed interfaces/classes (`ImportService`, `ImportResult`) with strict types and clear PHPDoc contracts for Issue #02.
-5. **Web UI Scaffold (`web/`)**:
-   - Initialize React + TypeScript + Vite (`strict: true` in `tsconfig.json`).
-   - Create `web/src/api/client.ts` exporting `export const SYNC_CLIENT_REV = '6279b67c';` and a basic `checkHealth()` call using `import.meta.env.VITE_API_BASE_URL`.
-   - Minimal `App.tsx` placeholder rendering "Enrolment Sync" so `npm run build` and `docker compose up` succeed cleanly.
-6. **Documentation (`README.md`, `DECISIONS.md`, `AI_USAGE.md`)**:
-   - Replace starter `README.md` with initial overview, prerequisites, `.env` setup, `docker compose up`, `php bin/sync create-schema`, and test commands.
-   - Update `DECISIONS.md` using the `[DEC-XX]` format from `CLAUDE.MD` (e.g., `DB_PASSWORD` vs `DB_PASS`, natural key uniqueness & indexing, `php:8.4-cli` custom Dockerfile for `pdo_pgsql`).
-   - Update `AI_USAGE.md` with Issue #01 AI assistance notes and any corrections made.
+### Stage 6: Tests & Living Documentation
+1. **Unit Tests (`tests/Unit/`)**:
+   - `NormalizerTest.php`: email lowercasing/trimming, name whitespace collapsing while preserving `O'Brien` / `McDonald` / Māori macrons (`Māori`), NZST (`2026-07-15T09:00:00` -> `2026-07-14T21:00:00Z`) and NZDT (`2026-01-15T09:00:00` -> `2026-01-14T20:00:00Z`) UTC conversion, rejecting `2026-02-30T09:00:00`.
+   - `ValidatorTest.php`: strict precedence (`missing_field` before `invalid_email` before `bad_date` before `ends_before_start`), `ends_at == starts_at` allowed, invalid `role`/`status` -> `missing_field`.
+2. **Integration Tests (`tests/Integration/`)**:
+   - `ImportServiceTest.php`:
+     - Dry-run on `sample/enrolments_sample.csv` against an empty DB verifies exact outcomes (line 5 `invalid_email`, line 10 `missing_field`, lines 15 & 16 `role_conflict_in_file`, all others `create`/`ok`), and confirms DB remains empty after `preview()`.
+     - `apply()` inserts valid rows, second `apply()` of the same file returns 0 creates/updates and all `unchanged`.
+     - Stale DB protection: older `source_updated_at` in a subsequent file is classified as `skip` (`stale_source`) and does not overwrite stored values.
+     - In-file duplicate & stale source: first occurrence wins; later older row -> `stale_source`, later equal/newer row -> `duplicate_in_file`.
+     - `writeRejectsCsv()` writes only `skip` and `conflict` rows.
+   - **Memory Benchmark Verification**:
+     - Run a script or PHPUnit test generating a 200,000-row CSV and executing `preview()` and `apply()` under `php -d memory_limit=128M`, asserting peak memory (`memory_get_peak_usage(true)`) stays under `128M`.
+3. **Living Documentation**:
+   - Update `DECISIONS.md` (`[DEC-XX]`) for any new ambiguities resolved (e.g., extra CSV columns like `notes`, handling timestamps with offsets vs offset-less, advisory lock key choice, `source_updated_at` equality when mutable fields are unchanged).
+   - Update `AI_USAGE.md` with Issue #02 assistance and any defects caught/fixed.
+   - Verify zero forbidden strings in `README.md`, `DECISIONS.md`, and `AI_USAGE.md`.
 
 ---
 
-## 5. Acceptance Criteria & Verification Checklist
+## 6. Acceptance Criteria & Verification Checklist
 
-Run and verify every item before marking Issue #01 complete:
-
-- [ ] **Composer**: `composer validate --strict` passes and `composer dump-autoload` succeeds cleanly.
-- [ ] **Docker Compose**: `docker compose up -d --build` starts `db` (PostgreSQL 16 healthy), `api` (PHP 8.4 with `pdo_pgsql`), and `web` (Vite) with zero hard-coded credentials.
-- [ ] **Idempotent Schema Creation**: Running `php bin/sync create-schema` twice in a row against a fresh PostgreSQL 16 database exits `0` both times without errors.
-- [ ] **Schema Verification**: Inspecting PostgreSQL via `psql -c "\d enrolments"` confirms:
-  - All required columns and types (`BIGSERIAL`, `VARCHAR`, `TIMESTAMPTZ` in UTC, `TEXT`).
-  - `CHECK` constraints on `role` (`student`, `teacher`, `assistant`) and `status` (`active`, `suspended`).
-  - `UNIQUE (email, course_code, role)` constraint and supporting indexes.
-  - `sync_rev TEXT NOT NULL DEFAULT '80bf0e70'`.
-- [ ] **Frontend Build**: `cd web && npm run build` (TypeScript strict check + Vite bundle) completes with zero errors and `web/src/api/client.ts` exports `SYNC_CLIENT_REV`.
-- [ ] **Automated Test**: `vendor/bin/phpunit` runs at least one integration/unit test verifying `SchemaManager::createSchema()` idempotency and config validation.
-- [ ] **Documentation Hygiene**:
-  - `DECISIONS.md` and `AI_USAGE.md` are updated for Issue #01.
-  - `grep -rnE "sync_rev|80bf0e70|batch_origin|0ba22bdb|SYNC_CLIENT_REV|6279b67c" README.md DECISIONS.md AI_USAGE.md` returns **zero matches**.
+- [ ] Row validation rejects `missing_field`, `invalid_email`, `bad_date`, and `ends_before_start` as `skip` in strict order before any in-file conflict/duplicate evaluation.
+- [ ] `role_conflict_in_file` marks **all** valid rows sharing `(email, course_code)` with differing roles as `conflict` and applies none of them.
+- [ ] `stale_source` and `duplicate_in_file` keep the first occurrence in the file and skip later occurrences with exact reason codes.
+- [ ] Existing PostgreSQL records with a newer `source_updated_at` are never overwritten by older incoming rows.
+- [ ] `preview()` never writes to PostgreSQL.
+- [ ] Applying the same file twice yields `unchanged` and zero DB mutations on the second run.
+- [ ] `apply()` acquires `pg_advisory_xact_lock` inside a transaction for concurrency safety.
+- [ ] Processing a 200,000-row CSV completes within `php -d memory_limit=128M`.
+- [ ] `vendor/bin/phpunit` passes all unit and integration tests.
+- [ ] `DECISIONS.md` and `AI_USAGE.md` are updated for Issue #02 with zero references to `sync_rev`, `80bf0e70`, `batch_origin`, or `0ba22bdb`.

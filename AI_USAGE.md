@@ -47,3 +47,11 @@ What AI produced: Initial `web/tsconfig.json` and `web/src/api/client.ts` used `
 How it was noticed: `npm run build` failed during `tsc -b` with `TS2339: Property 'env' does not exist on type 'ImportMeta'`, and `composer validate --strict` exited non-zero due to the missing license warning.
 
 How it was corrected: Added `web/src/vite-env.d.ts` (`/// <reference types="vite/client" />`) and `"license": "MIT"` in `composer.json`, then re-verified both builds cleanly.
+
+Defect 4 — PHP 8.4 `fgetcsv()` / `fputcsv()` Escape Parameter Deprecation (Issue #02):
+
+What AI produced: Initial `CsvStreamReader` and `writeRejectsCsv()` drafts omitted the `$escape` argument in `fgetcsv()` / `fputcsv()`, which triggers deprecation notices in PHP 8.4 and fails PHPUnit `failOnWarning="true"` / `failOnRisky="true"`.
+
+How it was noticed: Reviewing PHP 8.4 CSV stream handling against `phpunit.xml` strictness settings.
+
+How it was corrected: Explicitly passed `escape: ''` to all `fgetcsv()` and `fputcsv()` calls across `CsvStreamReader` and `ImportService`.
