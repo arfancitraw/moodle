@@ -79,3 +79,11 @@ What AI produced: Initial `SyncMcpServer` returned a JSON-RPC response for `noti
 How it was noticed: Reviewing JSON-RPC 2.0 notification rules and MCP `initialize` schema expectations before finalizing `McpServerIntegrationTest`.
 
 How it was corrected: Suppressed responses for any incoming message without an `id` key and cast empty capability/ping maps to `(object) []` so PHP encodes them as `{}`.
+
+Defect 8 — Buffering 200k-Row CLI JSON Output in PHPUnit `stream_get_contents()` (Issue #06):
+
+What AI produced: Initial `MemoryLimit200kTest` planned to capture all 200,000 JSON rows via `proc_open` stdout pipe into a PHPUnit string variable before inspecting it.
+
+How it was noticed: Buffering ~10 MB of JSON stdout inside the test runner process is unnecessary when verifying the `128M` subprocess boundary.
+
+How it was corrected: Redirected the `--dry-run --format=json` subprocess STDOUT to a temporary file (`> $jsonOutPath`), verified exit code `0`, empty STDERR, and JSON structure head, and cleaned up the temporary files in `finally`.

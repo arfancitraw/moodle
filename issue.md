@@ -1,189 +1,111 @@
-# Issue 05: Optional MCP Server (stdio with Preview-First Token Guardrail)
+# Issue 06: Automated Test Suite and Final Documentation Deliverables
 
 ## 1. Objective & Scope
 
-Implement the optional **Model Context Protocol (MCP) server over stdio** (`bin/mcp-sync` + `src/Mcp/`), exposing the shared `ImportService` (`src/Core/ImportService.php`) to AI agents and MCP clients via two tools:
-1. `preview_import`
-2. `apply_import`
-
-To enforce human/agent review before any database mutation, `apply_import` **must strictly refuse to run** without a valid HMAC-signed `preview_token` issued by `preview_import` for the **exact same canonical file path and unmodified file content** (SHA-256 hash).
+Complete the automated PHPUnit 11 test suite proving all critical functional, edge-case, concurrency (`pg_advisory_xact_lock`), idempotency, and `memory_limit=128M` (200,000-row) requirements, and finalize the three mandatory deliverables (`README.md`, `DECISIONS.md`, and `AI_USAGE.md`).
 
 ### Authoritative References
-- **Engineering Guidelines**: `CLAUDE.MD` (shared import core rule, `128M` memory budget, living documentation rules, schema guardrails).
-- **Domain Specification**: `docs/reference/challenge-specification.md` (Optional Extra: MCP Server over stdio, `preview_import` and `apply_import`, token requirement).
-- **Existing Foundation (Issues #01–#04)**:
-  - `bin/mcp-sync` (executable entrypoint skeleton)
-  - `src/Mcp/Server.php` (skeleton to replace with `SyncMcpServer.php`)
-  - `src/Config/AppConfig.php` (`$previewTokenSecret`, `getInstitutionDateTimeZone()`)
-  - `src/Core/ImportService.php` (`preview()`, `apply()`)
-  - `src/Database/Connection.php`
+- **Engineering Guidelines**: `CLAUDE.MD` (128M memory limit for 200k rows, concurrency rules, living documentation rules, schema guardrails, public submission hygiene).
+- **Domain Specification**: `docs/reference/challenge-specification.md` (deliverables, automated tests, error handling, CLI JSON contract).
+- **Existing Test Suite on `main` (30 tests, 244 assertions)**:
+  - `phpunit.xml`
+  - `tests/Unit/`: `AppConfigTest.php`, `NormalizerTest.php`, `ValidatorTest.php`, `SyncCommandTest.php`, `UploadStorageTest.php`, `PreviewTokenManagerTest.php`
+  - `tests/Integration/`: `SchemaManagerTest.php`, `ImportServiceTest.php`, `CliIntegrationTest.php`, `HttpApiIntegrationTest.php`, `McpServerIntegrationTest.php`
 
 ---
 
 ## 2. Critical Guardrails & Coding Standards
 
-1. **PHP 8.4 & Style**: PSR-12, `declare(strict_types=1);` in every file, no global state.
-2. **Clean STDOUT Protocol Framing**:
-   - STDOUT is strictly reserved for newline-delimited JSON-RPC 2.0 responses (one JSON object per line, flushed immediately).
-   - Never print warnings, debug text, or logs to STDOUT; route all diagnostics and structured logs exclusively to STDERR.
-3. **Single Shared Import Core**:
-   - Both `preview_import` and `apply_import` must delegate directly to `ImportService::preview()` and `ImportService::apply()`.
-   - Bound preview rows returned in `preview_import` (e.g. `MAX_PREVIEW_ROWS = 500` with `truncated: bool` + full `summary`) so large 200,000-row CSVs stay well within `memory_limit=128M` and MCP response size limits.
-4. **Internal Conventions (Do Not Document)**:
-   - If emitting a structured JSON log entry to STDERR on `apply_import`, include `"batch_origin": "0ba22bdb"`.
-   - **STRICT PROHIBITION**: Never mention `sync_rev`, `'80bf0e70'`, `batch_origin`, `'0ba22bdb'`, `SYNC_CLIENT_REV`, or `'6279b67c'` in `README.md`, `DECISIONS.md`, `AI_USAGE.md`, or MCP tool descriptions.
-5. **Living Documentation**:
-   - Update `README.md`, `DECISIONS.md` (`[DEC-XX]`), and `AI_USAGE.md` for Issue #05 before marking the issue complete.
+1. **PHP 8.4 & Style**: PSR-12, `declare(strict_types=1);` in every test file, no hard-coded credentials (always load via `config/config.php`).
+2. **Database State Isolation (CRITICAL)**:
+   - Introduce `tests/Integration/DatabaseTestCase.php` that initializes schema once (`SchemaManager::createSchema()`) and executes `TRUNCATE TABLE enrolments RESTART IDENTITY` in `setUp()` before every integration test so tests never leak state.
+3. **Documentation Hygiene (STRICT PROHIBITION)**:
+   - Never mention `sync_rev`, `'80bf0e70'`, `batch_origin`, `'0ba22bdb'`, `SYNC_CLIENT_REV`, or `'6279b67c'` in `README.md`, `DECISIONS.md`, `AI_USAGE.md`, or any user-facing documentation.
+   - Verify with `grep -rnE "sync_rev|80bf0e70|batch_origin|0ba22bdb|SYNC_CLIENT_REV|6279b67c" README.md DECISIONS.md AI_USAGE.md`.
+4. **Public Repo Hygiene**:
+   - Ensure `web/.vite/` cache artifacts (if accidentally tracked) and `issue.md` are considered cleanly; check `.gitignore` excludes `/web/.vite/` and `/web/tsconfig.tsbuildinfo`.
 
 ---
 
-## 3. MCP Protocol & Tool Specification
+## 3. Gap Analysis & New Tests to Add
 
-### 3.1 JSON-RPC 2.0 over stdio
-- Read newline-delimited JSON-RPC 2.0 messages from `$stdin` (`STDIN`) until EOF.
-- Support:
-  - `initialize` -> return `{ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "enrolment-sync-mcp", version: "1.0.0" } }`.
-  - `notifications/initialized` -> notification (no `id`), no response written.
-  - `ping` -> return `{}`.
-  - `tools/list` -> return `{ tools: [preview_import, apply_import] }` with JSON Schema `inputSchema`.
-  - `tools/call` -> invoke matching tool and return `{ content: [{ type: "text", text: "<json>" }], isError: false|true }`.
-- Unknown methods with an `id` return JSON-RPC error `-32601` (`Method not found`).
-- Malformed JSON lines return JSON-RPC error `-32700` (`Parse error`) without crashing the stdio loop.
-
-### 3.2 Tool Definitions
-
-#### `preview_import`
-- **Input Schema**:
-  ```json
-  {
-    "type": "object",
-    "properties": {
-      "file_path": {
-        "type": "string",
-        "description": "Absolute or workspace-relative path to the CSV file to preview."
-      }
-    },
-    "required": ["file_path"],
-    "additionalProperties": false
-  }
-  ```
-- **Behavior**:
-  1. Validate `file_path` is a non-empty string pointing to a readable regular file.
-  2. Run `ImportService::preview($filePath, $onRow)` (read-only; zero DB writes), capturing up to `500` sample row outcomes plus full `summary` counts.
-  3. Issue an HMAC-signed `preview_token` via `PreviewTokenManager::issue($filePath)`.
-  4. Return tool result (`isError: false`) containing `preview_token`, `file_path`, `summary`, `elapsed_ms`, `truncated`, and `rows`.
-
-#### `apply_import`
-- **Input Schema**:
-  ```json
-  {
-    "type": "object",
-    "properties": {
-      "file_path": {
-        "type": "string",
-        "description": "Path to the CSV file previously previewed."
-      },
-      "preview_token": {
-        "type": "string",
-        "description": "Signed token returned by preview_import for this exact file."
-      }
-    },
-    "required": ["file_path", "preview_token"],
-    "additionalProperties": false
-  }
-  ```
-- **Behavior**:
-  1. Verify `file_path` and `preview_token` are non-empty strings.
-  2. Call `PreviewTokenManager::verify($previewToken, $filePath)`:
-     - Checks base64url payload + HMAC-SHA256 signature (`hash_equals`) using `PREVIEW_TOKEN_SECRET`.
-     - Checks TTL expiration (e.g. `ttlSeconds = 1800` / 30 minutes).
-     - Checks canonical `realpath($filePath)` matches the token's `canonical_path`.
-     - Checks current `hash_file('sha256', $filePath)` matches the token's `file_hash` (rejects if the file was modified after `preview_import` ran).
-  3. If verification fails, return an MCP tool error (`isError: true`) with a clear explanation and perform **zero** database writes.
-  4. When valid, execute `ImportService::apply($filePath)`, emit structured JSON log to STDERR, and return `isError: false` with `applied: true`, `summary`, and `elapsed_ms`.
-
----
-
-## 4. Target Module Structure
+Building on the existing 30 tests, add the following missing test coverage and shared base class:
 
 ```text
-bin/
-└── mcp-sync                             # Executable stdio MCP entrypoint (chmod +x)
-src/
-└── Mcp/
-    ├── PreviewTokenManager.php          # Stateless HMAC-SHA256 signer/verifier bound to (canonical_path, sha256, issued_at, nonce)
-    ├── SyncMcpServer.php                # JSON-RPC 2.0 stdio server (injectable stdin/stdout/stderr/pdoFactory for testing)
-    └── Server.php                       # Remove placeholder skeleton after updating bin/mcp-sync
 tests/
 ├── Unit/
-│   └── PreviewTokenManagerTest.php      # Issue/verify happy path, forged token, wrong file, modified file, expired TTL
+│   ├── NormalizerTest.php                  # Expand if needed (BOM, fractional seconds, Unicode diacritics, NZST/NZDT)
+│   ├── ValidatorTest.php                   # Expand if needed (malformed column counts, invalid role/status)
+│   └── DiffEngineInFileTest.php            # NEW: Focused tests for duplicate_in_file, stale_source, role_conflict_in_file
 └── Integration/
-    └── McpServerIntegrationTest.php     # Full stdio JSON-RPC flow: initialize -> tools/list -> apply without token -> apply wrong/edited file -> preview -> apply
+    ├── DatabaseTestCase.php                # NEW: Shared base class with schema init + TRUNCATE in setUp() + temp CSV helper
+    ├── ConcurrencyTest.php                 # NEW: Two parallel `proc_open` `php bin/sync import` processes on overlapping CSVs
+    ├── MemoryLimit200kTest.php             # NEW: 200,000-row CSV under `php -d memory_limit=128M bin/sync import` (--dry-run --format=json & live apply)
+    ├── SchemaManagerTest.php               # Extend DatabaseTestCase
+    ├── ImportServiceTest.php               # Extend DatabaseTestCase (+ explicit valid update test)
+    ├── CliIntegrationTest.php              # Extend DatabaseTestCase (+ invalid args / missing file exit codes)
+    ├── HttpApiIntegrationTest.php          # Extend DatabaseTestCase
+    └── McpServerIntegrationTest.php        # Extend DatabaseTestCase
 ```
 
 ---
 
-## 5. Step-by-Step Implementation Guide
+## 4. Step-by-Step Implementation Guide
 
-### Stage 1: Implement `src/Mcp/PreviewTokenManager.php`
-1. Constructor: `string $secret`, `int $ttlSeconds = 1800`, `?Closure $clock = null` (injectable clock for deterministic TTL expiry tests).
-2. `issue(string $filePath): string`:
-   - Resolve `$realPath = realpath($filePath)`; throw `RuntimeException` if unreadable/non-existent.
-   - Compute `$fileHash = hash_file('sha256', $realPath)`.
-   - Construct payload: `['v' => 1, 'path' => $realPath, 'hash' => $fileHash, 'iat' => $now, 'nonce' => bin2hex(random_bytes(8))]`.
-   - Encode payload with base64url (`rtrim(strtr(base64_encode($json), '+/', '-_'), '=')`).
-   - Compute `$sig = hash_hmac('sha256', $encodedPayload, $this->secret)`.
-   - Return `$encodedPayload . '.' . $sig`.
-3. `verify(string $token, string $filePath): void`:
-   - Split `$token` on `.`; verify exact 2 parts and 64-hex-char signature.
-   - Recompute HMAC and compare with `hash_equals`.
-   - Decode JSON payload; verify `v`, `path`, `hash`, `iat`.
-   - Check `($now - $iat) <= $this->ttlSeconds` and `$iat <= $now + 60`.
-   - Resolve `realpath($filePath)` and verify `hash_equals($payload['path'], $realPath)`.
-   - Compute current `hash_file('sha256', $realPath)` and verify `hash_equals($payload['hash'], $currentHash)`.
-   - Throw descriptive `RuntimeException` on any failure.
+### Stage 1: Create `tests/Integration/DatabaseTestCase.php`
+1. Create an abstract `DatabaseTestCase extends TestCase` providing:
+   - `protected AppConfig $config`
+   - `protected PDO $pdo`
+   - `protected string $rootDir`
+   - `setUp()`: loads `config/config.php`, connects via `Connection::create()`, calls `(new SchemaManager($this->pdo))->createSchema()` once, and executes `TRUNCATE TABLE enrolments RESTART IDENTITY`.
+   - Helper `writeTempCsv(array $lines): string` with automatic cleanup in `tearDown()`.
+2. Refactor existing integration tests (`SchemaManagerTest`, `ImportServiceTest`, `CliIntegrationTest`, `HttpApiIntegrationTest`, `McpServerIntegrationTest`) to extend `DatabaseTestCase`.
 
-### Stage 2: Implement `src/Mcp/SyncMcpServer.php`
-1. Constructor accepts `AppConfig $config`, injectable `$stdin = STDIN`, `$stdout = STDOUT`, `$stderr = STDERR`, `?Closure $pdoFactory = null`, `?PreviewTokenManager $tokenManager = null`.
-2. `listen(): int`:
-   - Loop `while (($line = fgets($this->stdin)) !== false)`:
-     - Trim line; skip blank lines.
-     - Decode JSON; on decode error write JSON-RPC `-32700` error response and continue.
-     - Dispatch via `handleMessage(array $message): ?array`:
-       - If notification (no `id` key, e.g., `notifications/initialized`), return `null`.
-       - Route `initialize`, `ping`, `tools/list`, `tools/call`, or return `-32601`.
-     - If response is non-null, write `json_encode($response, JSON_THROW_ON_ERROR) . "\n"` to `$this->stdout` and `fflush($this->stdout)`.
-   - Return `0` on clean EOF.
-3. Tool execution in `tools/call`:
-   - Catch `\Throwable` inside tool handlers and return `{ content: [{ type: "text", text: json_encode(['error' => $e->getMessage()]) }], isError: true }` so the server never crashes mid-session.
+### Stage 2: Expand Unit Tests (`tests/Unit/`)
+1. Create `tests/Unit/DiffEngineInFileTest.php`:
+   - Tests in-file `duplicate_in_file` (first wins, later equal/newer skipped), `stale_source` (later older skipped), `role_conflict_in_file` (all valid rows sharing `(email, course_code)` with differing roles marked `conflict`, including case-insensitive email matching), and verifies invalid rows (`skip`) never trigger false `role_conflict_in_file` or `duplicate_in_file`.
+2. Ensure `NormalizerTest.php` and `ValidatorTest.php` cover:
+   - Malformed CSV row (`malformed => true`) -> `missing_field`.
+   - Invalid `role` / `status` -> `missing_field`.
+   - Fractional seconds ISO-8601 timestamps in NZST (+12:00) and NZDT (+13:00).
 
-### Stage 3: Update `bin/mcp-sync` & `README.md`
-1. Update `bin/mcp-sync` to instantiate `SyncMcpServer` and call `exit($server->listen())`; remove `src/Mcp/Server.php`.
-2. Add an "MCP Server (Optional)" section to `README.md` showing how to run `php bin/mcp-sync` (or via `docker compose exec -i api php bin/mcp-sync`) and explaining the `preview_import` -> `apply_import` workflow.
+### Stage 3: Add Concurrency & 200,000-Row Memory Tests (`tests/Integration/`)
+1. Create `tests/Integration/ConcurrencyTest.php`:
+   - Generate two overlapping CSV files (e.g., 500 rows each with overlapping `(email, course_code, role)` keys where File B has newer `source_updated_at` for half the rows and older `source_updated_at` for the other half).
+   - Launch two `php bin/sync import --file ... --format=json` subprocesses **simultaneously** via `proc_open()`.
+   - Wait for both processes to exit and assert:
+     - Both exit with code `0` (no deadlocks, no unique constraint violations, no partial corruption).
+     - Both emit valid JSON on STDOUT and empty STDERR.
+     - Final PostgreSQL state matches the deterministic highest-`source_updated_at` values for every key (newest timestamp always wins regardless of lock acquisition order!).
+2. Create `tests/Integration/MemoryLimit200kTest.php`:
+   - Generate a 200,000-row temporary CSV file (using a streaming `fopen`/`fwrite` loop so the test runner itself uses negligible RAM).
+   - Run subprocess 1: `php -d memory_limit=128M bin/sync import --file <tmp> --dry-run --format=json` redirected to a temp output file; assert exit code `0`, empty STDERR, 0 rows in PostgreSQL, and valid JSON output starting with `{"rows":[` and ending with `]}`.
+   - Run subprocess 2: `php -d memory_limit=128M bin/sync import --file <tmp> --format=text`; assert exit code `0`, empty STDERR, and `SELECT COUNT(*) FROM enrolments` equals `200000`.
+   - Clean up the temp files in `finally` / `tearDown()`.
 
-### Stage 4: Automated Tests & Living Documentation
-1. Write `tests/Unit/PreviewTokenManagerTest.php` covering:
-   - Valid issue + verify.
-   - Tampered signature / malformed token rejected.
-   - Token for File A rejected when verifying File B.
-   - Token rejected after modifying File A's contents.
-   - Expired token rejected using injected clock.
-2. Write `tests/Integration/McpServerIntegrationTest.php` driving `SyncMcpServer` via in-memory `php://temp` streams (and/or subprocess `php bin/mcp-sync`):
-   - `initialize` + `notifications/initialized` + `tools/list` (verifies `preview_import` and `apply_import` schemas).
-   - `apply_import` without `preview_token` -> `isError: true`, 0 rows in DB.
-   - `apply_import` with token from File A targeting File B -> `isError: true`, 0 rows in DB.
-   - `preview_import` on `sample/enrolments_sample.csv` -> `isError: false`, returns `preview_token`, 0 rows in DB.
-   - `apply_import` with issued `preview_token` -> `isError: false`, 32 rows persisted in PostgreSQL.
-3. Update `DECISIONS.md` (`[DEC-XX]`) and `AI_USAGE.md` for Issue #05, and verify zero forbidden internal strings.
+### Stage 4: Finalize Living Documentation (`README.md`, `DECISIONS.md`, `AI_USAGE.md`)
+1. **Finalize `README.md`**:
+   - Overview & architecture summary (shared PHP 8.4 import core across CLI, HTTP API, React + TypeScript + Vite Web UI, and optional stdio MCP server).
+   - Prerequisites (Docker Compose or local PHP 8.4 + PostgreSQL 16 + Node 22).
+   - Configuration reference table (`.env.example` variables).
+   - Step-by-step commands to run Docker Compose, Web UI (`http://localhost:5173`), HTTP API (`http://localhost:8080`), CLI (`create-schema` & `import`), MCP server (`bin/mcp-sync`), and PHPUnit test suite.
+2. **Audit & Finalize `DECISIONS.md`**:
+   - Review all `[DEC-01]` through `[DEC-15]` entries across Issues #01–#06 for clarity, completeness, and formatting consistency.
+   - Add `[DEC-16]` if any testing/concurrency/memory-benchmark decision was made in Issue #06.
+3. **Audit & Finalize `AI_USAGE.md`**:
+   - Ensure all Issues #01–#06 are concisely logged with concrete, honest examples of AI defects caught and fixed during development.
+4. **Hygiene & Verification**:
+   - Run `grep -rnE "sync_rev|80bf0e70|batch_origin|0ba22bdb|SYNC_CLIENT_REV|6279b67c" README.md DECISIONS.md AI_USAGE.md` and confirm **zero matches**.
+   - Run `docker compose exec -T api vendor/bin/phpunit` and verify 100% pass rate (including `ConcurrencyTest` and `MemoryLimit200kTest`).
+   - Run `cd web && npm run build` to confirm frontend still compiles cleanly.
 
 ---
 
-## 6. Acceptance Criteria & Verification Checklist
+## 5. Acceptance Criteria & Verification Checklist
 
-- [ ] `tools/list` advertises `preview_import` and `apply_import` with accurate JSON Schemas.
-- [ ] Calling `apply_import` without a `preview_token` returns `isError: true` and performs zero database writes.
-- [ ] Calling `apply_import` with a token from File A targeting File B (or after editing File A) returns `isError: true` and performs zero database writes.
-- [ ] Calling `preview_import` followed by `apply_import` with the issued token succeeds and commits valid rows via `ImportService`.
-- [ ] `bin/mcp-sync` is executable and communicates cleanly over stdio without polluting STDOUT.
-- [ ] `vendor/bin/phpunit` passes all unit and integration tests.
-- [ ] `README.md`, `DECISIONS.md`, and `AI_USAGE.md` are updated for Issue #05 with zero forbidden internal strings.
+- [ ] `DatabaseTestCase.php` isolates every integration test via `TRUNCATE TABLE enrolments RESTART IDENTITY`.
+- [ ] `vendor/bin/phpunit` passes 100% of unit and integration tests cleanly against PostgreSQL 16.
+- [ ] `ConcurrencyTest` passes with two simultaneous `bin/sync import` subprocesses and deterministic final DB state.
+- [ ] `MemoryLimit200kTest` passes both `--dry-run --format=json` and live import of 200,000 rows under `php -d memory_limit=128M`.
+- [ ] `cd web && npm run build` passes with zero errors.
+- [ ] `README.md`, `DECISIONS.md`, and `AI_USAGE.md` are complete across Issues #01–#06 and contain zero references to internal schema/log/client tokens.

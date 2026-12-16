@@ -2,6 +2,14 @@
 
 An Enrolment Sync tool for importing Student Information System (SIS) CSV exports into PostgreSQL 16 via a shared PHP 8.4 import core (`src/Core/`), CLI (`bin/sync`), HTTP API (`public/index.php`), React + TypeScript + Vite Web UI (`web/`), and optional stdio MCP server (`bin/mcp-sync`).
 
+## Architecture
+
+- **Shared Import Core (`src/Core/`)**: Single streaming CSV reader, normaliser (`Pacific/Auckland` -> UTC), strict validator, two-pass memory-bounded diff engine (200,000 rows within `memory_limit=128M`), and `pg_advisory_xact_lock`-protected transactional upserts.
+- **CLI (`bin/sync`)**: Supports `create-schema` and `import --file <csv> [--dry-run] [--format=json|text]`.
+- **HTTP API (`public/index.php`, `src/Http/`)**: Serves `/api/health`, `/api/imports/preview`, `/api/imports/apply`, and `/api/imports/{token}/rejects.csv`.
+- **Web UI (`web/`)**: React + TypeScript + Vite interface for uploading CSVs, filtering diff previews, applying imports, and downloading `rejects.csv`.
+- **MCP Server (`bin/mcp-sync`, `src/Mcp/`)**: Optional stdio JSON-RPC 2.0 server exposing `preview_import` and `apply_import` with preview-first token verification.
+
 ## Prerequisites
 
 - Docker & Docker Compose
@@ -29,7 +37,7 @@ cp .env.example .env
 
 ## Running with Docker Compose
 
-Start PostgreSQL 16, the PHP 8.4 API, and the Vite Web UI:
+Start PostgreSQL 16, the PHP 8.4 API (`http://localhost:8080`), and the Vite Web UI (`http://localhost:5173`):
 
 ```bash
 docker compose up -d --build
@@ -48,11 +56,16 @@ docker compose exec api php bin/sync create-schema
 # Create or verify the PostgreSQL 16 schema (idempotent)
 php bin/sync create-schema
 
-# Import enrolments (to be implemented in subsequent issues)
-php bin/sync import --file sample/enrolments_sample.csv [--dry-run] [--format=json|text]
+# Dry-run with exact JSON output
+php bin/sync import --file sample/enrolments_sample.csv --dry-run --format=json
+
+# Apply import to PostgreSQL
+php bin/sync import --file sample/enrolments_sample.csv
 ```
 
 ## Running Tests
+
+Run the full PHPUnit 11 unit and integration test suite (including concurrency and 200,000-row `128M` memory tests):
 
 ```bash
 docker compose exec api vendor/bin/phpunit
