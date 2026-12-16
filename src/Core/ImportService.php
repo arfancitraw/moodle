@@ -92,7 +92,27 @@ final class ImportService
             throw new InvalidArgumentException('Output stream must be a valid PHP resource.');
         }
 
-        fputcsv($outputStream, ['line', 'action', 'reason', 'detail'], ',', '"', '');
+        fputcsv(
+            $outputStream,
+            [
+                'line',
+                'action',
+                'reason',
+                'error_detail',
+                'email',
+                'first_name',
+                'last_name',
+                'course_code',
+                'role',
+                'starts_at',
+                'ends_at',
+                'status',
+                'source_updated_at',
+            ],
+            ',',
+            '"',
+            ''
+        );
 
         $count = 0;
         $this->preview($csvPath, static function (RowOutcome $outcome) use ($outputStream, &$count): void {
@@ -100,6 +120,7 @@ final class ImportService
                 return;
             }
 
+            $fields = $outcome->rawFields;
             fputcsv(
                 $outputStream,
                 [
@@ -107,6 +128,15 @@ final class ImportService
                     $outcome->action->value,
                     $outcome->reason->value,
                     $outcome->detail,
+                    $fields['email'] ?? ($outcome->row?->email ?? ''),
+                    $fields['first_name'] ?? ($outcome->row?->firstName ?? ''),
+                    $fields['last_name'] ?? ($outcome->row?->lastName ?? ''),
+                    $fields['course_code'] ?? ($outcome->row?->courseCode ?? ''),
+                    $fields['role'] ?? ($outcome->row?->role ?? ''),
+                    $fields['starts_at'] ?? '',
+                    $fields['ends_at'] ?? '',
+                    $fields['status'] ?? ($outcome->row?->status ?? ''),
+                    $fields['source_updated_at'] ?? '',
                 ],
                 ',',
                 '"',

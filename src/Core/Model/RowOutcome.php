@@ -9,12 +9,18 @@ namespace EnrolmentSync\Core\Model;
  */
 final readonly class RowOutcome
 {
+    /**
+     * @param array<string, array{old: string, new: string}> $changes
+     * @param array<string, string> $rawFields
+     */
     public function __construct(
         public int $line,
         public RowAction $action,
         public ReasonCode $reason,
         public string $detail = '',
         public ?NormalizedRow $row = null,
+        public array $changes = [],
+        public array $rawFields = [],
     ) {
     }
 

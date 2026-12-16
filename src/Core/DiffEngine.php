@@ -148,7 +148,13 @@ final class DiffEngine
         foreach ($chunk as $lineNumber => $rawRow) {
             $validated = $this->validator->validate($lineNumber, $rawRow);
             if ($validated instanceof RowOutcome) {
-                $resolvedByLine[$lineNumber] = $validated;
+                $resolvedByLine[$lineNumber] = new RowOutcome(
+                    line: $validated->line,
+                    action: $validated->action,
+                    reason: $validated->reason,
+                    detail: $validated->detail,
+                    rawFields: $rawRow['fields'],
+                );
                 continue;
             }
 
@@ -165,6 +171,7 @@ final class DiffEngine
                         $validated->courseCode,
                     ),
                     row: $validated,
+                    rawFields: $rawRow['fields'],
                 );
                 continue;
             }
@@ -181,6 +188,7 @@ final class DiffEngine
                         reason: ReasonCode::StaleSource,
                         detail: sprintf('Older source_updated_at than line %d.', $firstLine),
                         row: $validated,
+                        rawFields: $rawRow['fields'],
                     );
                 } else {
                     $resolvedByLine[$lineNumber] = new RowOutcome(
@@ -189,6 +197,7 @@ final class DiffEngine
                         reason: ReasonCode::DuplicateInFile,
                         detail: sprintf('Duplicate of line %d in the same file.', $firstLine),
                         row: $validated,
+                        rawFields: $rawRow['fields'],
                     );
                 }
                 continue;
@@ -224,6 +233,7 @@ final class DiffEngine
                     reason: ReasonCode::StaleSource,
                     detail: 'Incoming source_updated_at is older than stored record.',
                     row: $row,
+                    rawFields: $chunk[$lineNumber]['fields'],
                 );
                 continue;
             }
@@ -243,6 +253,7 @@ final class DiffEngine
                 action: RowAction::Update,
                 reason: ReasonCode::Ok,
                 row: $row,
+                changes: $this->computeChanges($row, $stored),
             );
             $toWrite[] = $row;
         }
@@ -336,6 +347,39 @@ final class DiffEngine
             && $incoming->startsAtUtc->getTimestamp() === (int) $stored['starts_at_epoch']
             && $incoming->endsAtUtc->getTimestamp() === (int) $stored['ends_at_epoch']
             && $incoming->status === $stored['status'];
+    }
+
+    /**
+     * @param array<string, mixed> $stored
+     * @return array<string, array{old: string, new: string}>
+     */
+    private function computeChanges(NormalizedRow $incoming, array $stored): array
+    {
+        $changes = [];
+
+        if ($incoming->firstName !== $stored['first_name']) {
+            $changes['first_name'] = ['old' => (string) $stored['first_name'], 'new' => $incoming->firstName];
+        }
+        if ($incoming->lastName !== $stored['last_name']) {
+            $changes['last_name'] = ['old' => (string) $stored['last_name'], 'new' => $incoming->lastName];
+        }
+        if ($incoming->startsAtUtc->getTimestamp() !== (int) $stored['starts_at_epoch']) {
+            $changes['starts_at'] = [
+                'old' => gmdate('Y-m-d\TH:i:s\Z', (int) $stored['starts_at_epoch']),
+                'new' => $incoming->startsAtUtc->format('Y-m-d\TH:i:s\Z'),
+            ];
+        }
+        if ($incoming->endsAtUtc->getTimestamp() !== (int) $stored['ends_at_epoch']) {
+            $changes['ends_at'] = [
+                'old' => gmdate('Y-m-d\TH:i:s\Z', (int) $stored['ends_at_epoch']),
+                'new' => $incoming->endsAtUtc->format('Y-m-d\TH:i:s\Z'),
+            ];
+        }
+        if ($incoming->status !== $stored['status']) {
+            $changes['status'] = ['old' => (string) $stored['status'], 'new' => $incoming->status];
+        }
+
+        return $changes;
     }
 
     private static function roleBit(string $role): int
