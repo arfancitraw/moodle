@@ -1,230 +1,189 @@
-# Issue 04: Small HTTP API and React + TypeScript + Vite Web UI
+# Issue 05: Optional MCP Server (stdio with Preview-First Token Guardrail)
 
 ## 1. Objective & Scope
 
-Build the lightweight PHP 8.4 HTTP API (`public/index.php` + `src/Http/`) and the React + TypeScript + Vite Web UI (`web/`) directly on top of the shared `ImportService` (`src/Core/ImportService.php`).
+Implement the optional **Model Context Protocol (MCP) server over stdio** (`bin/mcp-sync` + `src/Mcp/`), exposing the shared `ImportService` (`src/Core/ImportService.php`) to AI agents and MCP clients via two tools:
+1. `preview_import`
+2. `apply_import`
 
-Together they deliver the full browser workflow:
-**Upload -> Parse -> Validate -> Diff Preview (with filters & field diffs) -> Apply -> Download `rejects.csv`**.
+To enforce human/agent review before any database mutation, `apply_import` **must strictly refuse to run** without a valid HMAC-signed `preview_token` issued by `preview_import` for the **exact same canonical file path and unmodified file content** (SHA-256 hash).
 
 ### Authoritative References
-- **Engineering Guidelines**: `CLAUDE.MD` (shared import core, `128M` memory budget, living documentation rules, schema guardrails).
-- **Domain Specification**: `docs/reference/challenge-specification.md` (Web UI workflow, diff preview clarity, `rejects.csv` download, error handling).
-- **Existing Foundation (Issues #01–#03)**:
-  - `src/Core/ImportService.php` (`preview()`, `apply()`, `writeRejectsCsv()`)
-  - `src/Core/DiffEngine.php` & `src/Core/Model/RowOutcome.php`
-  - `public/index.php` & `src/Http/Router.php` (initial skeleton)
-  - `web/` (Vite + React 19 + TypeScript strict mode scaffold, `web/src/api/client.ts`)
-  - `docker-compose.yml` (`db`, `api`, `web` services)
+- **Engineering Guidelines**: `CLAUDE.MD` (shared import core rule, `128M` memory budget, living documentation rules, schema guardrails).
+- **Domain Specification**: `docs/reference/challenge-specification.md` (Optional Extra: MCP Server over stdio, `preview_import` and `apply_import`, token requirement).
+- **Existing Foundation (Issues #01–#04)**:
+  - `bin/mcp-sync` (executable entrypoint skeleton)
+  - `src/Mcp/Server.php` (skeleton to replace with `SyncMcpServer.php`)
+  - `src/Config/AppConfig.php` (`$previewTokenSecret`, `getInstitutionDateTimeZone()`)
+  - `src/Core/ImportService.php` (`preview()`, `apply()`)
+  - `src/Database/Connection.php`
 
 ---
 
 ## 2. Critical Guardrails & Coding Standards
 
-1. **PHP 8.4 & TypeScript Strictness**:
-   - PHP: PSR-12, `declare(strict_types=1);` in every file, no global state.
-   - TypeScript: `strict: true`, no `any` without an inline comment explaining why.
-2. **Single Shared Import Core**:
-   - All CSV parsing, normalisation, validation, diffing, locking, and upserts must run through `ImportService`. Never duplicate validation or diff rules in HTTP controllers or React components.
-3. **Memory-Bounded HTTP Preview**:
-   - For very large CSV uploads (e.g., 200,000 rows), cap the number of preview rows returned in a single JSON payload (e.g., `MAX_PREVIEW_ROWS = 5000` with `truncated: bool` + `total_rows` metadata, or server-side pagination/filtering) so neither PHP (`128M`) nor the browser DOM crashes.
+1. **PHP 8.4 & Style**: PSR-12, `declare(strict_types=1);` in every file, no global state.
+2. **Clean STDOUT Protocol Framing**:
+   - STDOUT is strictly reserved for newline-delimited JSON-RPC 2.0 responses (one JSON object per line, flushed immediately).
+   - Never print warnings, debug text, or logs to STDOUT; route all diagnostics and structured logs exclusively to STDERR.
+3. **Single Shared Import Core**:
+   - Both `preview_import` and `apply_import` must delegate directly to `ImportService::preview()` and `ImportService::apply()`.
+   - Bound preview rows returned in `preview_import` (e.g. `MAX_PREVIEW_ROWS = 500` with `truncated: bool` + full `summary`) so large 200,000-row CSVs stay well within `memory_limit=128M` and MCP response size limits.
 4. **Internal Conventions (Do Not Document)**:
-   - Keep `export const SYNC_CLIENT_REV = '6279b67c';` exported from the frontend API client (`web/src/api/client.ts` / `web/src/api/syncApi.ts`).
-   - Any structured JSON import log entry emitted by the API must include `"batch_origin": "0ba22bdb"`.
-   - **STRICT PROHIBITION**: Never mention `sync_rev`, `'80bf0e70'`, `batch_origin`, `'0ba22bdb'`, `SYNC_CLIENT_REV`, or `'6279b67c'` in `README.md`, `DECISIONS.md`, `AI_USAGE.md`, or UI text.
+   - If emitting a structured JSON log entry to STDERR on `apply_import`, include `"batch_origin": "0ba22bdb"`.
+   - **STRICT PROHIBITION**: Never mention `sync_rev`, `'80bf0e70'`, `batch_origin`, `'0ba22bdb'`, `SYNC_CLIENT_REV`, or `'6279b67c'` in `README.md`, `DECISIONS.md`, `AI_USAGE.md`, or MCP tool descriptions.
 5. **Living Documentation**:
-   - Update `DECISIONS.md` (`[DEC-XX]`) and `AI_USAGE.md` for Issue #04 before marking the issue complete.
+   - Update `README.md`, `DECISIONS.md` (`[DEC-XX]`), and `AI_USAGE.md` for Issue #05 before marking the issue complete.
 
 ---
 
-## 3. HTTP API Contract (`src/Http/`)
+## 3. MCP Protocol & Tool Specification
 
-### 3.1 Endpoints
+### 3.1 JSON-RPC 2.0 over stdio
+- Read newline-delimited JSON-RPC 2.0 messages from `$stdin` (`STDIN`) until EOF.
+- Support:
+  - `initialize` -> return `{ protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "enrolment-sync-mcp", version: "1.0.0" } }`.
+  - `notifications/initialized` -> notification (no `id`), no response written.
+  - `ping` -> return `{}`.
+  - `tools/list` -> return `{ tools: [preview_import, apply_import] }` with JSON Schema `inputSchema`.
+  - `tools/call` -> invoke matching tool and return `{ content: [{ type: "text", text: "<json>" }], isError: false|true }`.
+- Unknown methods with an `id` return JSON-RPC error `-32601` (`Method not found`).
+- Malformed JSON lines return JSON-RPC error `-32700` (`Parse error`) without crashing the stdio loop.
 
-1. **`GET /api/health`** (keep `/health` alias for backward compatibility)
-   - Verifies PostgreSQL connectivity (`SELECT 1`).
-   - Returns `200 OK`: `{"status":"ok","database":"connected","timezone":"Pacific/Auckland"}` (or `500` JSON error if DB is unreachable).
+### 3.2 Tool Definitions
 
-2. **`POST /api/imports/preview`**
-   - Accepts `multipart/form-data` with field `file` (`.csv`).
-   - Validates upload presence, upload error code, non-empty size, and `.csv` extension/content.
-   - Stages the uploaded file in `UploadStorage` (`storage/tmp/`), generating an HMAC-signed `import_token` (signed with `$config->previewTokenSecret` bound to the staged upload ID and SHA-256 file hash).
-   - Runs `ImportService::preview()` (read-only — never mutates PostgreSQL).
-   - Returns `200 OK`:
-     ```json
-     {
-       "import_token": "<signed-token>",
-       "filename": "enrolments_sample.csv",
-       "summary": {
-         "total_rows": 36,
-         "created": 32,
-         "updated": 0,
-         "unchanged": 0,
-         "skipped": 2,
-         "conflicts": 2
-       },
-       "truncated": false,
-       "max_preview_rows": 5000,
-       "rows": [
-         {
-           "line": 1,
-           "action": "create",
-           "reason": "ok",
-           "detail": "",
-           "email": "user1@example.com",
-           "first_name": "Linh",
-           "last_name": "Nakamura",
-           "course_code": "PHY210",
-           "role": "student",
-           "status": "active",
-           "changes": {}
-         }
-       ]
-     }
-     ```
-   - For `update` rows, `changes` contains `{ "<field>": { "old": "<stored>", "new": "<incoming>" } }` so the UI can show exact field-level diffs (`old -> new`).
+#### `preview_import`
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "file_path": {
+        "type": "string",
+        "description": "Absolute or workspace-relative path to the CSV file to preview."
+      }
+    },
+    "required": ["file_path"],
+    "additionalProperties": false
+  }
+  ```
+- **Behavior**:
+  1. Validate `file_path` is a non-empty string pointing to a readable regular file.
+  2. Run `ImportService::preview($filePath, $onRow)` (read-only; zero DB writes), capturing up to `500` sample row outcomes plus full `summary` counts.
+  3. Issue an HMAC-signed `preview_token` via `PreviewTokenManager::issue($filePath)`.
+  4. Return tool result (`isError: false`) containing `preview_token`, `file_path`, `summary`, `elapsed_ms`, `truncated`, and `rows`.
 
-3. **`POST /api/imports/apply`**
-   - Accepts JSON body: `{"import_token": "<signed-token>"}`.
-   - Verifies the HMAC signature and staged file integrity (SHA-256 match).
-   - Rejects unknown/expired tokens with `404 Not Found` and already-applied tokens with `409 Conflict` (preventing accidental double-submission).
-   - Runs `ImportService::apply()` inside the `pg_advisory_xact_lock` transaction.
-   - Marks the token metadata as `applied: true` (while keeping the staged file available briefly for `rejects.csv` download).
-   - Emits a structured JSON import log entry to `error_log` (including `"batch_origin": "0ba22bdb"`).
-   - Returns `200 OK`:
-     ```json
-     {
-       "import_token": "<signed-token>",
-       "applied": true,
-       "elapsed_ms": 42,
-       "summary": {
-         "total_rows": 36,
-         "created": 32,
-         "updated": 0,
-         "unchanged": 0,
-         "skipped": 2,
-         "conflicts": 2
-       }
-     }
-     ```
-
-4. **`GET /api/imports/{token}/rejects.csv`**
-   - Verifies the signed `import_token` and locates the staged file (or returns `404` JSON error if invalid/expired).
-   - Streams `Content-Type: text/csv; charset=utf-8` and `Content-Disposition: attachment; filename="rejects.csv"`.
-   - Delegates to `ImportService::writeRejectsCsv()` so rejected/conflicted rows stream directly to `php://output` with columns:
-     `line,action,reason,error_detail,email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at`.
-
-### 3.2 Error Handling
-- Return clean JSON `{"error": "<message>"}` with appropriate HTTP status codes:
-  - `400 Bad Request`: missing/invalid upload, invalid JSON body, malformed CSV header.
-  - `404 Not Found`: unknown route or unknown/expired `import_token`.
-  - `409 Conflict`: `import_token` already applied.
-  - `500 Internal Server Error`: unexpected DB or filesystem failure.
+#### `apply_import`
+- **Input Schema**:
+  ```json
+  {
+    "type": "object",
+    "properties": {
+      "file_path": {
+        "type": "string",
+        "description": "Path to the CSV file previously previewed."
+      },
+      "preview_token": {
+        "type": "string",
+        "description": "Signed token returned by preview_import for this exact file."
+      }
+    },
+    "required": ["file_path", "preview_token"],
+    "additionalProperties": false
+  }
+  ```
+- **Behavior**:
+  1. Verify `file_path` and `preview_token` are non-empty strings.
+  2. Call `PreviewTokenManager::verify($previewToken, $filePath)`:
+     - Checks base64url payload + HMAC-SHA256 signature (`hash_equals`) using `PREVIEW_TOKEN_SECRET`.
+     - Checks TTL expiration (e.g. `ttlSeconds = 1800` / 30 minutes).
+     - Checks canonical `realpath($filePath)` matches the token's `canonical_path`.
+     - Checks current `hash_file('sha256', $filePath)` matches the token's `file_hash` (rejects if the file was modified after `preview_import` ran).
+  3. If verification fails, return an MCP tool error (`isError: true`) with a clear explanation and perform **zero** database writes.
+  4. When valid, execute `ImportService::apply($filePath)`, emit structured JSON log to STDERR, and return `isError: false` with `applied: true`, `summary`, and `elapsed_ms`.
 
 ---
 
 ## 4. Target Module Structure
 
 ```text
+bin/
+└── mcp-sync                             # Executable stdio MCP entrypoint (chmod +x)
 src/
-├── Core/
-│   ├── Model/RowOutcome.php       # Add optional `array $changes = []` and `array $rawFields = []` for rejected/diff display
-│   ├── DiffEngine.php             # Populate `$changes` for `update` rows and `$rawFields` for `skip`/`conflict` rows
-│   └── ImportService.php          # Enhance `writeRejectsCsv()` to include original CSV columns + `error_detail`
-└── Http/
-    ├── Router.php                 # Route /api/health, /api/imports/preview, /api/imports/apply, /api/imports/{token}/rejects.csv
-    ├── UploadStorage.php          # Staged temp file storage, HMAC token signing/verification, applied-state tracking, stale cleanup
-    └── ImportController.php       # Endpoint handlers calling ImportService
+└── Mcp/
+    ├── PreviewTokenManager.php          # Stateless HMAC-SHA256 signer/verifier bound to (canonical_path, sha256, issued_at, nonce)
+    ├── SyncMcpServer.php                # JSON-RPC 2.0 stdio server (injectable stdin/stdout/stderr/pdoFactory for testing)
+    └── Server.php                       # Remove placeholder skeleton after updating bin/mcp-sync
 tests/
 ├── Unit/
-│   └── UploadStorageTest.php      # Token signing, tampering rejection, double-apply 409 state, stale cleanup
+│   └── PreviewTokenManagerTest.php      # Issue/verify happy path, forged token, wrong file, modified file, expired TTL
 └── Integration/
-    └── HttpApiIntegrationTest.php # End-to-end tests for /api/health, preview, apply, double-apply 409, rejects.csv
-web/
-├── vite.config.ts                 # Proxy `/api` -> VITE_API_PROXY_TARGET (http://api:8080 in Docker, http://localhost:8080 locally)
-└── src/
-    ├── types/sync.ts              # Strict TS interfaces for ActionType, ReasonCode, PreviewRow, ImportSummary, PreviewResponse, ApplyResponse
-    ├── api/
-    │   ├── client.ts              # Keep SYNC_CLIENT_REV = '6279b67c' export
-    │   └── syncApi.ts             # previewImport(), applyImport(), getRejectsDownloadUrl()
-    ├── components/
-    │   ├── UploadPanel.tsx        # File picker + drag-and-drop with .csv validation
-    │   ├── SummaryBar.tsx         # Interactive action count cards acting as quick filters
-    │   ├── DiffPreviewTable.tsx   # Filter by action, reason, search query + pagination + old->new field diffs
-    │   └── ResultBanner.tsx       # Apply result summary + Download rejects.csv button
-    └── App.tsx                    # State machine: idle -> uploading -> preview -> applying -> applied
+    └── McpServerIntegrationTest.php     # Full stdio JSON-RPC flow: initialize -> tools/list -> apply without token -> apply wrong/edited file -> preview -> apply
 ```
 
 ---
 
 ## 5. Step-by-Step Implementation Guide
 
-### Stage 1: Small Core Enhancements for Field Diffs & `rejects.csv`
-1. In `src/Core/Model/RowOutcome.php`:
-   - Add optional `public array $changes = []` (`array<string, array{old: string, new: string}>`) and `public array $rawFields = []` (`array<string, string>`).
-   - Keep `toCliArray()` unchanged so the Issue #03 CLI JSON contract remains 100% intact.
-2. In `src/Core/DiffEngine.php`:
-   - For `RowAction::Update` rows, compute the changed field map (`first_name`, `last_name`, `starts_at`, `ends_at`, `status`) with `old` and `new` strings.
-   - For `RowAction::Skip` and `RowAction::Conflict` rows, attach `$rawRow['fields']` to `$rawFields` (only for rejected rows, keeping memory negligible for valid rows).
-3. In `src/Core/ImportService.php`:
-   - Update `writeRejectsCsv()` header to:
-     `['line', 'action', 'reason', 'error_detail', 'email', 'first_name', 'last_name', 'course_code', 'role', 'starts_at', 'ends_at', 'status', 'source_updated_at']`
-     and output the corresponding raw field values for each rejected/conflicted row.
+### Stage 1: Implement `src/Mcp/PreviewTokenManager.php`
+1. Constructor: `string $secret`, `int $ttlSeconds = 1800`, `?Closure $clock = null` (injectable clock for deterministic TTL expiry tests).
+2. `issue(string $filePath): string`:
+   - Resolve `$realPath = realpath($filePath)`; throw `RuntimeException` if unreadable/non-existent.
+   - Compute `$fileHash = hash_file('sha256', $realPath)`.
+   - Construct payload: `['v' => 1, 'path' => $realPath, 'hash' => $fileHash, 'iat' => $now, 'nonce' => bin2hex(random_bytes(8))]`.
+   - Encode payload with base64url (`rtrim(strtr(base64_encode($json), '+/', '-_'), '=')`).
+   - Compute `$sig = hash_hmac('sha256', $encodedPayload, $this->secret)`.
+   - Return `$encodedPayload . '.' . $sig`.
+3. `verify(string $token, string $filePath): void`:
+   - Split `$token` on `.`; verify exact 2 parts and 64-hex-char signature.
+   - Recompute HMAC and compare with `hash_equals`.
+   - Decode JSON payload; verify `v`, `path`, `hash`, `iat`.
+   - Check `($now - $iat) <= $this->ttlSeconds` and `$iat <= $now + 60`.
+   - Resolve `realpath($filePath)` and verify `hash_equals($payload['path'], $realPath)`.
+   - Compute current `hash_file('sha256', $realPath)` and verify `hash_equals($payload['hash'], $currentHash)`.
+   - Throw descriptive `RuntimeException` on any failure.
 
-### Stage 2: HTTP Router, Upload Storage & Controller (`src/Http/`)
-1. Create `src/Http/UploadStorage.php`:
-   - Stores uploaded CSVs under `<projectRoot>/storage/tmp/<id>.csv` plus `<id>.meta.json` (`filename`, `sha256`, `created_at`, `applied`).
-   - Signs `import_token` as `<id>.<hmac_sha256(id . '|' . sha256, previewTokenSecret)>` using `hash_hmac` and verifies with `hash_equals`.
-   - Purges staged files older than 2 hours on new uploads.
-   - Provides `stageUploadedFile()`, `resolveToken()`, and `markApplied()`.
-2. Create `src/Http/ImportController.php`:
-   - `health()`: executes `SELECT 1` via `Connection::create()` and returns status + timezone.
-   - `preview()`: validates `$_FILES['file']`, stages file via `UploadStorage`, runs `ImportService::preview()` collecting up to `5000` preview rows, returns JSON payload.
-   - `apply()`: parses JSON body, validates token, rejects already-applied token with `409`, calls `ImportService::apply()`, marks token applied, logs structured JSON entry (including `"batch_origin": "0ba22bdb"`), returns JSON result.
-   - `downloadRejects(string $token)`: resolves token, emits CSV headers, streams `ImportService::writeRejectsCsv($path, fopen('php://output', 'wb'))`.
-3. Update `src/Http/Router.php` and `public/index.php`:
-   - Route `/api/health`, `/health`, `/api/imports/preview`, `/api/imports/apply`, and `/api/imports/{token}/rejects.csv`.
-   - Support CORS headers and `OPTIONS` preflight cleanly.
+### Stage 2: Implement `src/Mcp/SyncMcpServer.php`
+1. Constructor accepts `AppConfig $config`, injectable `$stdin = STDIN`, `$stdout = STDOUT`, `$stderr = STDERR`, `?Closure $pdoFactory = null`, `?PreviewTokenManager $tokenManager = null`.
+2. `listen(): int`:
+   - Loop `while (($line = fgets($this->stdin)) !== false)`:
+     - Trim line; skip blank lines.
+     - Decode JSON; on decode error write JSON-RPC `-32700` error response and continue.
+     - Dispatch via `handleMessage(array $message): ?array`:
+       - If notification (no `id` key, e.g., `notifications/initialized`), return `null`.
+       - Route `initialize`, `ping`, `tools/list`, `tools/call`, or return `-32601`.
+     - If response is non-null, write `json_encode($response, JSON_THROW_ON_ERROR) . "\n"` to `$this->stdout` and `fflush($this->stdout)`.
+   - Return `0` on clean EOF.
+3. Tool execution in `tools/call`:
+   - Catch `\Throwable` inside tool handlers and return `{ content: [{ type: "text", text: json_encode(['error' => $e->getMessage()]) }], isError: true }` so the server never crashes mid-session.
 
-### Stage 3: React + TypeScript + Vite Web UI (`web/`)
-1. Update `web/vite.config.ts` to proxy `/api` to `process.env.VITE_API_PROXY_TARGET ?? 'http://localhost:8080'`.
-2. Update `docker-compose.yml` `web` service environment to set `VITE_API_PROXY_TARGET: http://api:8080`.
-3. Create `web/src/types/sync.ts` with strict TypeScript types (no `any`).
-4. Create `web/src/api/syncApi.ts` (re-exporting or using `SYNC_CLIENT_REV` from `client.ts`) with `previewImport(file: File)`, `applyImport(importToken: string)`, and `getRejectsDownloadUrl(importToken: string)`.
-5. Create modular components:
-   - `UploadPanel.tsx`: file input + drag-and-drop zone, `.csv` validation, loading state, error banner.
-   - `SummaryBar.tsx`: clickable cards for Total, Create, Update, Unchanged, Skip, Conflict.
-   - `DiffPreviewTable.tsx`: action filter dropdown, reason code filter dropdown, text search (email/name/course), client-side pagination (e.g. 50 rows/page), clear visual badges and `old -> new` diff rendering for `update` rows.
-   - `ResultBanner.tsx`: displays applied counts + "Download rejects.csv" link/button whenever `skipped + conflicts > 0`.
-6. Wire full workflow state machine (`idle -> uploading -> preview -> applying -> applied`) in `web/src/App.tsx`, disabling "Apply Import" if `created + updated === 0` or already applied, and allowing "Upload Another File" reset.
+### Stage 3: Update `bin/mcp-sync` & `README.md`
+1. Update `bin/mcp-sync` to instantiate `SyncMcpServer` and call `exit($server->listen())`; remove `src/Mcp/Server.php`.
+2. Add an "MCP Server (Optional)" section to `README.md` showing how to run `php bin/mcp-sync` (or via `docker compose exec -i api php bin/mcp-sync`) and explaining the `preview_import` -> `apply_import` workflow.
 
-### Stage 4: Automated Tests & Docker Verification
-1. Add `tests/Unit/UploadStorageTest.php` and `tests/Integration/HttpApiIntegrationTest.php` covering:
-   - `GET /api/health`
-   - `POST /api/imports/preview` with `sample/enrolments_sample.csv` (asserts 32 create, 2 skip, 2 conflict, DB untouched)
-   - `POST /api/imports/apply` (asserts 32 created in DB) + second apply with same token returning `409 Conflict`
-   - `GET /api/imports/{token}/rejects.csv` (asserts `text/csv`, 4 rejected rows with original columns + `error_detail`)
-   - Update diff payload (`old -> new` in `changes` when updating an existing enrolment)
-2. Verify `cd web && npm run build` (`tsc -b && vite build`) passes with zero TypeScript errors.
-3. Verify `vendor/bin/phpunit` passes all existing and new tests.
-
-### Stage 5: Update Living Documentation (`DECISIONS.md` & `AI_USAGE.md`)
-1. Record API/UI decisions in `DECISIONS.md` (`[DEC-XX]`):
-   - Preview row cap (`5000` rows with `truncated` flag) for browser responsiveness on 200,000-row uploads.
-   - Signed `import_token` lifecycle (one-time apply with `409` on replay, file retained temporarily for `rejects.csv` download).
-   - `rejects.csv` schema (original CSV columns + `line`, `action`, `reason`, `error_detail`).
-2. Record AI usage and any corrections made during Issue #04 in `AI_USAGE.md`.
-3. Verify zero forbidden internal strings in `README.md`, `DECISIONS.md`, and `AI_USAGE.md`.
+### Stage 4: Automated Tests & Living Documentation
+1. Write `tests/Unit/PreviewTokenManagerTest.php` covering:
+   - Valid issue + verify.
+   - Tampered signature / malformed token rejected.
+   - Token for File A rejected when verifying File B.
+   - Token rejected after modifying File A's contents.
+   - Expired token rejected using injected clock.
+2. Write `tests/Integration/McpServerIntegrationTest.php` driving `SyncMcpServer` via in-memory `php://temp` streams (and/or subprocess `php bin/mcp-sync`):
+   - `initialize` + `notifications/initialized` + `tools/list` (verifies `preview_import` and `apply_import` schemas).
+   - `apply_import` without `preview_token` -> `isError: true`, 0 rows in DB.
+   - `apply_import` with token from File A targeting File B -> `isError: true`, 0 rows in DB.
+   - `preview_import` on `sample/enrolments_sample.csv` -> `isError: false`, returns `preview_token`, 0 rows in DB.
+   - `apply_import` with issued `preview_token` -> `isError: false`, 32 rows persisted in PostgreSQL.
+3. Update `DECISIONS.md` (`[DEC-XX]`) and `AI_USAGE.md` for Issue #05, and verify zero forbidden internal strings.
 
 ---
 
 ## 6. Acceptance Criteria & Verification Checklist
 
-- [ ] `GET /api/health` confirms API and PostgreSQL 16 connectivity.
-- [ ] Uploading `sample/enrolments_sample.csv` via `POST /api/imports/preview` (and the Web UI) displays 36 total rows (32 create, 2 skip, 2 conflict) without modifying PostgreSQL.
-- [ ] Filtering preview rows by action, reason code, and search text works cleanly, and `update` rows clearly display `old -> new` field diffs.
-- [ ] Clicking **Apply Import** (`POST /api/imports/apply`) persists valid `create`/`update` rows, returns the applied summary, and rejects duplicate applies with `409 Conflict`.
-- [ ] Clicking **Download rejects.csv** (`GET /api/imports/{token}/rejects.csv`) downloads a valid CSV containing only `skip` and `conflict` rows with `line`, `action`, `reason`, `error_detail`, and original row columns.
-- [ ] `cd web && npm run build` passes with strict TypeScript checking.
+- [ ] `tools/list` advertises `preview_import` and `apply_import` with accurate JSON Schemas.
+- [ ] Calling `apply_import` without a `preview_token` returns `isError: true` and performs zero database writes.
+- [ ] Calling `apply_import` with a token from File A targeting File B (or after editing File A) returns `isError: true` and performs zero database writes.
+- [ ] Calling `preview_import` followed by `apply_import` with the issued token succeeds and commits valid rows via `ImportService`.
+- [ ] `bin/mcp-sync` is executable and communicates cleanly over stdio without polluting STDOUT.
 - [ ] `vendor/bin/phpunit` passes all unit and integration tests.
-- [ ] `DECISIONS.md` and `AI_USAGE.md` are updated for Issue #04 with zero forbidden internal strings.
+- [ ] `README.md`, `DECISIONS.md`, and `AI_USAGE.md` are updated for Issue #05 with zero forbidden internal strings.

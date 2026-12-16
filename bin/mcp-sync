@@ -9,8 +9,8 @@ $loadConfig = require dirname(__DIR__) . '/config/config.php';
 
 try {
     $config = $loadConfig();
-    $server = new EnrolmentSync\Mcp\Server($config);
-    exit($server->run());
+    $server = new EnrolmentSync\Mcp\SyncMcpServer($config);
+    exit($server->listen());
 } catch (Throwable $e) {
     fwrite(STDERR, sprintf("Fatal error: %s\n", $e->getMessage()));
     exit(1);
