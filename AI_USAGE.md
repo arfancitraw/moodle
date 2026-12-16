@@ -71,3 +71,11 @@ What AI produced: Initial `web/vite.config.ts` had no `/api` proxy and `web/src/
 How it was noticed: Reviewing `docker-compose.yml` service networking (`web` -> `api:8080`) alongside browser fetch calls.
 
 How it was corrected: Configured `web/vite.config.ts` to proxy `/api` using `VITE_API_PROXY_TARGET` (`http://api:8080` in `docker-compose.yml`, `http://localhost:8080` locally) and defaulted `VITE_API_BASE_URL` to `""`.
+
+Defect 7 — Stdio MCP Notification Handling & Empty Capabilities Object Serialization (Issue #05):
+
+What AI produced: Initial `SyncMcpServer` returned a JSON-RPC response for `notifications/initialized` (which has no `id`) and serialized `'tools' => []` as a JSON array `[]` instead of a JSON object `{}` in `initialize` capabilities.
+
+How it was noticed: Reviewing JSON-RPC 2.0 notification rules and MCP `initialize` schema expectations before finalizing `McpServerIntegrationTest`.
+
+How it was corrected: Suppressed responses for any incoming message without an `id` key and cast empty capability/ping maps to `(object) []` so PHP encodes them as `{}`.

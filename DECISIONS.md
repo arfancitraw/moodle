@@ -153,3 +153,13 @@ Options Considered:
 - Export `line,action,reason,error_detail` followed by all 9 original CSV columns (`email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at`).
 
 Decision & Rationale: Chose option 2 so an administrator can open `rejects.csv`, see both why each row failed and the original values, fix them, and re-upload.
+
+### [DEC-15] Stateless HMAC Preview Token Binding for MCP `apply_import` (Issue #05)
+
+Context / Ambiguity: The brief requires `apply_import` to refuse execution without a token that `preview_import` issued for the same file, without specifying whether tokens should be stored in PostgreSQL or signed statelessly, or whether file edits after preview should invalidate the token.
+
+Options Considered:
+- Store issued preview tokens in an in-memory array inside `SyncMcpServer` (lost across stdio restarts) or add a new database table.
+- Issue stateless base64url + HMAC-SHA256 tokens signed with `PREVIEW_TOKEN_SECRET`, binding `(canonical_path, sha256_file_hash, issued_at, nonce)` with a 30-minute TTL.
+
+Decision & Rationale: Chose stateless HMAC-SHA256 tokens bound to both canonical path and SHA-256 content hash. This works cleanly across stdio process restarts without extra schema tables, rejects cross-file reuse, and detects if the CSV file was modified between `preview_import` and `apply_import`.

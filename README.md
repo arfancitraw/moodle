@@ -63,3 +63,18 @@ To type-check and build the frontend:
 ```bash
 cd web && npm install && npm run build
 ```
+
+## MCP Server (Optional)
+
+An optional stdio Model Context Protocol (MCP) server is provided at `bin/mcp-sync`, exposing two tools over the shared import core:
+
+- `preview_import` (`{ "file_path": "..." }`): Runs a read-only preview and issues a signed `preview_token` bound to the canonical file path and SHA-256 content hash.
+- `apply_import` (`{ "file_path": "...", "preview_token": "..." }`): Refuses to run without a valid, unexpired `preview_token` issued for that exact unmodified file, then applies the import inside a locked transaction.
+
+Run locally or via Docker Compose:
+
+```bash
+php bin/mcp-sync
+# or via Docker Compose
+docker compose exec -i api php bin/mcp-sync
+```
