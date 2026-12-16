@@ -163,3 +163,13 @@ Options Considered:
 - Issue stateless base64url + HMAC-SHA256 tokens signed with `PREVIEW_TOKEN_SECRET`, binding `(canonical_path, sha256_file_hash, issued_at, nonce)` with a 30-minute TTL.
 
 Decision & Rationale: Chose stateless HMAC-SHA256 tokens bound to both canonical path and SHA-256 content hash. This works cleanly across stdio process restarts without extra schema tables, rejects cross-file reuse, and detects if the CSV file was modified between `preview_import` and `apply_import`.
+
+### [DEC-16] Deterministic Integration Test Isolation via `DatabaseTestCase` (Issue #06)
+
+Context / Ambiguity: Running unit, CLI, HTTP, MCP, concurrency, and 200k-row tests in a single PHPUnit run requires guaranteed database isolation without leaking rows between test cases.
+
+Options Considered:
+- Wrap each test in a rolled-back PDO transaction (which prevents testing `proc_open` CLI subprocesses and `pg_advisory_xact_lock` concurrency).
+- Share a `DatabaseTestCase` base class that ensures the schema exists and runs `TRUNCATE TABLE enrolments RESTART IDENTITY` in `setUp()`.
+
+Decision & Rationale: Chose `TRUNCATE TABLE enrolments RESTART IDENTITY` in `DatabaseTestCase::setUp()` so subprocess CLI tests and parallel `proc_open` concurrency tests observe real committed PostgreSQL transactions cleanly.

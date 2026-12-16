@@ -4,39 +4,8 @@ declare(strict_types=1);
 
 namespace EnrolmentSync\Tests\Integration;
 
-use EnrolmentSync\Config\AppConfig;
-use EnrolmentSync\Database\Connection;
-use EnrolmentSync\Database\SchemaManager;
-use PDO;
-use PHPUnit\Framework\TestCase;
-
-final class CliIntegrationTest extends TestCase
+final class CliIntegrationTest extends DatabaseTestCase
 {
-    private PDO $pdo;
-    private string $rootDir;
-    /** @var list<string> */
-    private array $tempFiles = [];
-
-    protected function setUp(): void
-    {
-        $this->rootDir = dirname(__DIR__, 2);
-        $loadConfig = require $this->rootDir . '/config/config.php';
-        /** @var AppConfig $config */
-        $config = $loadConfig();
-        $this->pdo = Connection::create($config);
-        (new SchemaManager($this->pdo))->createSchema();
-        $this->pdo->exec('TRUNCATE TABLE enrolments RESTART IDENTITY');
-    }
-
-    protected function tearDown(): void
-    {
-        foreach ($this->tempFiles as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
-    }
-
     public function testCreateSchemaSubcommandIsIdempotent(): void
     {
         [$code1, $out1, $err1] = $this->execCli(['create-schema']);
@@ -97,41 +66,25 @@ final class CliIntegrationTest extends TestCase
         $unchanged = array_filter($decoded2['rows'], static fn (array $r): bool => $r['action'] === 'unchanged');
         self::assertCount(32, $unchanged);
 
-        // Header-only CSV outputs {"rows":[]}
-        $emptyCsv = tempnam(sys_get_temp_dir(), 'empty_csv_');
-        self::assertIsString($emptyCsv);
-        file_put_contents($emptyCsv, "email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at\n");
-        $this->tempFiles[] = $emptyCsv;
+        $emptyCsv = $this->writeTempCsv([
+            'email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at',
+        ]);
 
         [$code3, $out3, $err3] = $this->execCli(['import', '--file', $emptyCsv, '--dry-run', '--format=json']);
         self::assertSame(0, $code3, $err3);
         self::assertSame("{\"rows\":[]}\n", $out3);
     }
 
-    /**
-     * @param list<string> $args
-     * @return array{0: int, 1: string, 2: string}
-     */
-    private function execCli(array $args): array
+    public function testInvalidArgumentsAndMissingFileReturnNonZeroExitCodes(): void
     {
-        $cmd = array_merge([PHP_BINARY, $this->rootDir . '/bin/sync'], $args);
-        $descriptors = [
-            0 => ['pipe', 'r'],
-            1 => ['pipe', 'w'],
-            2 => ['pipe', 'w'],
-        ];
+        [$code1, $out1, $err1] = $this->execCli(['import', '--file', '/nonexistent/missing.csv', '--format=json']);
+        self::assertSame(1, $code1);
+        self::assertSame('', $out1);
+        self::assertStringContainsString('missing or unreadable', $err1);
 
-        $process = proc_open($cmd, $descriptors, $pipes, $this->rootDir);
-        self::assertIsResource($process);
-
-        fclose($pipes[0]);
-        $stdout = (string) stream_get_contents($pipes[1]);
-        $stderr = (string) stream_get_contents($pipes[2]);
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-
-        $exitCode = proc_close($process);
-
-        return [$exitCode, $stdout, $stderr];
+        [$code2, $out2, $err2] = $this->execCli(['unknown-command']);
+        self::assertSame(2, $code2);
+        self::assertSame('', $out2);
+        self::assertStringContainsString('Unknown command', $err2);
     }
 }

@@ -4,53 +4,19 @@ declare(strict_types=1);
 
 namespace EnrolmentSync\Tests\Integration;
 
-use EnrolmentSync\Config\AppConfig;
-use EnrolmentSync\Database\Connection;
-use EnrolmentSync\Database\SchemaManager;
 use EnrolmentSync\Mcp\SyncMcpServer;
 use PDO;
-use PHPUnit\Framework\TestCase;
 
-final class McpServerIntegrationTest extends TestCase
+final class McpServerIntegrationTest extends DatabaseTestCase
 {
-    private AppConfig $config;
-    private PDO $pdo;
-    private string $rootDir;
-    /** @var list<string> */
-    private array $tempFiles = [];
-
-    protected function setUp(): void
-    {
-        $this->rootDir = dirname(__DIR__, 2);
-        $loadConfig = require $this->rootDir . '/config/config.php';
-        /** @var AppConfig $config */
-        $config = $loadConfig();
-        $this->config = $config;
-        $this->pdo = Connection::create($config);
-        (new SchemaManager($this->pdo))->createSchema();
-        $this->pdo->exec('TRUNCATE TABLE enrolments RESTART IDENTITY');
-    }
-
-    protected function tearDown(): void
-    {
-        foreach ($this->tempFiles as $file) {
-            @unlink($file);
-        }
-    }
-
     public function testStdioLifecycleToolsListTokenGuardrailAndApply(): void
     {
         $samplePath = $this->rootDir . '/sample/enrolments_sample.csv';
-        $otherFile = tempnam(sys_get_temp_dir(), 'mcp_other_');
-        self::assertIsString($otherFile);
-        file_put_contents(
-            $otherFile,
-            "email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at\n"
-            . "other@example.com,Other,User,CS101,student,2026-03-01T09:00:00,2026-11-01T17:00:00,active,2026-02-01T08:00:00\n"
-        );
-        $this->tempFiles[] = $otherFile;
+        $otherFile = $this->writeTempCsv([
+            'email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at',
+            'other@example.com,Other,User,CS101,student,2026-03-01T09:00:00,2026-11-01T17:00:00,active,2026-02-01T08:00:00',
+        ]);
 
-        // Session 1: initialize, notifications/initialized, tools/list, apply without token, preview_import.
         $responses1 = $this->runSession([
             ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'initialize', 'params' => []],
             ['jsonrpc' => '2.0', 'method' => 'notifications/initialized'],
@@ -75,18 +41,15 @@ final class McpServerIntegrationTest extends TestCase
             ],
         ]);
 
-        // Notification produces no response -> 4 responses total.
         self::assertCount(4, $responses1);
         self::assertSame('enrolment-sync-mcp', $responses1[0]['result']['serverInfo']['name']);
 
         $toolNames = array_column($responses1[1]['result']['tools'], 'name');
         self::assertSame(['preview_import', 'apply_import'], $toolNames);
 
-        // apply_import without preview_token is rejected.
         self::assertTrue($responses1[2]['result']['isError']);
         self::assertSame(0, (int) $this->pdo->query('SELECT COUNT(*) FROM enrolments')->fetchColumn());
 
-        // preview_import succeeds and returns preview_token without writing to DB.
         self::assertFalse($responses1[3]['result']['isError']);
         $previewPayload = json_decode($responses1[3]['result']['content'][0]['text'], true, 512, JSON_THROW_ON_ERROR);
         $token = (string) $previewPayload['preview_token'];
@@ -94,7 +57,6 @@ final class McpServerIntegrationTest extends TestCase
         self::assertSame(32, $previewPayload['summary']['created']);
         self::assertSame(0, (int) $this->pdo->query('SELECT COUNT(*) FROM enrolments')->fetchColumn());
 
-        // Session 2: token for samplePath rejected on otherFile, then accepted on samplePath.
         $responses2 = $this->runSession([
             [
                 'jsonrpc' => '2.0',
