@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts","./src/api/client.ts"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts","./src/api/client.ts","./src/api/syncapi.ts","./src/components/diffpreviewtable.tsx","./src/components/resultbanner.tsx","./src/components/summarybar.tsx","./src/components/uploadpanel.tsx","./src/types/sync.ts"],"version":"5.9.3"}
