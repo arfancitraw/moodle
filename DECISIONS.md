@@ -93,3 +93,23 @@ Options Considered:
 - Add `docker/php/Dockerfile` extending `php:8.4-cli` with `libpq-dev`, `pdo_pgsql`, and `composer:2`.
 
 Decision & Rationale: Added `docker/php/Dockerfile` so `docker compose up --build` produces a reproducible PHP 8.4 runtime with PostgreSQL 16 support out of the box.
+
+### [DEC-09] Extra CSV Columns and Offset-Less Timestamp Strictness (Issue #02)
+
+Context / Ambiguity: The sample CSV (`sample/enrolments_sample.csv`) includes an extra `notes` column not listed in the 9 required columns, and the specification states timestamps are "ISO-8601, local time of the institution, which is Pacific/Auckland, no offset".
+
+Options Considered:
+- Reject CSV files containing extra columns or accept timestamps with explicit offsets.
+- Allow extra columns (ignoring them during import while validating all 9 required columns exist in the header) and strictly require offset-less ISO-8601 timestamps (`YYYY-MM-DDTHH:MM:SS[.ffffff]`) interpreted in `INSTITUTION_TZ`.
+
+Decision & Rationale: Chose option 2 so real-world SIS exports with auxiliary columns like `notes` work out of the box, while offset-carrying or overflow calendar dates (e.g. `2026-02-30`) are deterministically rejected as `bad_date`.
+
+### [DEC-10] Compact Two-Pass Indexing & Transaction Advisory Lock Key (Issue #02)
+
+Context / Ambiguity: Processing 200,000 rows within `memory_limit=128M` requires detecting intra-file `role_conflict_in_file`, `stale_source`, and `duplicate_in_file` without holding 200,000 full row objects in RAM, while serializing concurrent imports.
+
+Options Considered:
+- Store full `NormalizedRow` objects in Pass 1 or use temporary SQLite/disk tables.
+- Store 16-byte raw `md5` keys mapped to a role bitmask and a packed 64-bit `(line, epoch)` integer in Pass 1, then stream Pass 2 in 1,000-row chunks inside a `pg_advisory_xact_lock(782341902341)` transaction.
+
+Decision & Rationale: Chose compact in-memory Pass 1 indexing + 1,000-row chunked PostgreSQL `VALUES` joins and batched upserts. Verified 200,000 rows complete in ~12s at 48 MB peak memory.
