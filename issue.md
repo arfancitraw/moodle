@@ -1,276 +1,162 @@
-# Issue 02: Shared Import Core (Streaming CSV, Normalisation, Validation, Diff & Safe Apply)
+# Issue 03: CLI Entrypoint (`bin/sync`)
 
 ## 1. Objective & Scope
 
-Implement the central **Shared Import Core** under `src/Core/` so that the CLI (`bin/sync`), HTTP API (`public/index.php`), Web UI (`web/`), and optional stdio MCP server (`bin/mcp-sync`) all invoke one deterministic, memory-bounded import engine.
+Implement the production PHP 8.4 command-line interface (`bin/sync` + `src/Cli/SyncCommand.php`) wrapping the shared `ImportService` (`src/Core/ImportService.php`) and `SchemaManager` (`src/Database/SchemaManager.php`).
 
-The core must process up to **200,000 CSV rows within PHP's `memory_limit=128M`**, enforce strict normalisation and validation precedence, compute deterministic in-file and database diffs, guarantee idempotency, and protect concurrent writes using PostgreSQL transaction-scoped advisory locks.
+The CLI must strictly adhere to the automated evaluation contract: exact argument parsing, streaming JSON output (`{"rows":[{"line":1,"action":"create","reason":"ok"}]}`) that handles 200,000 rows within `memory_limit=128M`, read-only `--dry-run`, clear `--format=text` summaries, clean STDERR diagnostics, and deterministic POSIX exit codes (`0`, `1`, `2`).
 
 ### Authoritative References
-- **Engineering Guidelines**: `CLAUDE.MD` (shared core rule, `128M` memory budget, `pg_advisory_xact_lock`, living documentation rules, schema guardrails).
-- **Domain Specification**: `docs/reference/challenge-specification.md` (CSV columns, normalisation, validation order, reason codes, CLI JSON output shape).
-- **Existing Foundation (Issue #01)**:
-  - `src/Config/AppConfig.php` (`getInstitutionDateTimeZone(): DateTimeZone`)
-  - `src/Database/Connection.php` (PDO PostgreSQL 16 in UTC session timezone)
-  - `src/Database/SchemaManager.php` (`enrolments` table with `uq_enrolments_email_course_role (email, course_code, role)`)
-  - `sample/enrolments_sample.csv` (note: contains an extra `notes` column, invalid email on line 5, missing `last_name` on line 10, apostrophe in `O'Brien` on line 13, and a case-insensitive role conflict for `user15@example.com` on lines 15–16).
+- **Engineering Guidelines**: `CLAUDE.MD` (shared core rule, `128M` memory limit, living documentation rules, schema guardrails).
+- **Domain Specification**: `docs/reference/challenge-specification.md` (CLI commands, exact JSON shape, dry-run against empty DB, error handling).
+- **Existing Foundation (Issues #01 & #02)**:
+  - `bin/sync` (executable entrypoint)
+  - `src/Cli/Application.php` (initial skeleton to replace/refactor into `SyncCommand.php` or delegate to `SyncCommand`)
+  - `src/Core/ImportService.php` (`preview(string $csvPath, ?callable $onRow = null)` and `apply(string $csvPath, ?callable $onRow = null)`)
+  - `src/Core/Model/RowOutcome.php` (`toCliArray(): array{line: int, action: string, reason: string}`)
+  - `src/Database/Connection.php` & `src/Database/SchemaManager.php`
 
 ---
 
 ## 2. Critical Guardrails & Coding Standards
 
 1. **PHP 8.4 & Style**: PSR-12, `declare(strict_types=1);` in every file, no global state.
-2. **Memory Budget (`128M` for 200,000 rows)**:
-   - Never load the full CSV into memory (`file()`, `array_map()`, or buffering all 200,000 `RowOutcome` objects).
-   - Stream CSV rows lazily via PHP Generators (`yield`), use compact binary hash keys and packed integers in Pass 1, and invoke a streaming callback (`?callable $onRow`) in Pass 2 so callers (like CLI `--format=json`) can write output incrementally.
-3. **Database Schema & Internal Conventions**:
-   - Preserve the `enrolments.sync_rev` column default (`'80bf0e70'`) on inserts/updates (do not overwrite or drop it).
-   - If emitting structured JSON import log entries (e.g., via an internal logger), include `"batch_origin": "0ba22bdb"` on each JSON log entry.
-   - **STRICT PROHIBITION**: Never mention `sync_rev`, `'80bf0e70'`, `batch_origin`, or `'0ba22bdb'` in `README.md`, `DECISIONS.md`, `AI_USAGE.md`, or any user-facing documentation.
-4. **Living Documentation**:
-   - Update `DECISIONS.md` (`[DEC-XX]`) and `AI_USAGE.md` for Issue #02 before considering this issue complete.
+2. **Zero Business Logic Duplication**: `SyncCommand` must **only** parse CLI arguments, format output, and handle exit codes. All CSV reading, normalisation, validation, diffing, locking, and upserts must flow through `ImportService` and `SchemaManager`.
+3. **Memory Budget (`128M` for 200,000 rows)**:
+   - For `--format=json`, **never** accumulate `$rows[]` in an array and call `json_encode(['rows' => $rows])`.
+   - Stream each `RowOutcome` directly to the output stream inside the `$onRow` callback.
+4. **Clean STDOUT Guarantee**:
+   - In `--format=json` mode, STDOUT must contain **only** the JSON payload (`{"rows":[...]}\n`). Never emit warnings, debug text, or progress banners to STDOUT.
+   - All errors and usage messages must be written to STDERR.
+5. **Internal Conventions & Documentation Hygiene**:
+   - Never mention `sync_rev`, `'80bf0e70'`, `batch_origin`, `'0ba22bdb'`, `SYNC_CLIENT_REV`, or `'6279b67c'` in `README.md`, `DECISIONS.md`, `AI_USAGE.md`, or any user-facing docs or CLI help text.
+   - Update `DECISIONS.md` and `AI_USAGE.md` for Issue #03 before marking the issue complete.
 
 ---
 
-## 3. Domain Rules & Exact Precedence
+## 3. CLI Contract & Exact Behaviour
 
-### 3.1 Expected CSV Columns & Line Numbering
-- **Required header columns** (case-insensitive after `trim()`):
-  `email`, `first_name`, `last_name`, `course_code`, `role`, `starts_at`, `ends_at`, `status`, `source_updated_at`
-- **Extra columns** (such as `notes` in `sample/enrolments_sample.csv`): Allowed and ignored during import, while still preserved or ignored safely without failing header validation.
-- **Line numbering**: `line` is the **1-based data row index** (header row excluded; first data row after header is `line: 1`).
-- **UTF-8 BOM**: Strip leading `\xEF\xBB\xBF` from the first header cell if present.
+### 3.1 Supported Commands & Flags
 
-### 3.2 Normalisation Rules
-- `email`: `strtolower(trim($value))`.
-- `first_name`, `last_name`: `trim($value)` and collapse consecutive internal whitespace (`/\s+/u` -> `' '`). Preserve authentic character casing and Unicode diacritics (e.g., `O'Brien`, `McDonald`, Māori macrons) per `[DEC-02]`.
-- `course_code`: `trim($value)` (preserve case, or verify against existing DB/file consistently; note sample uses uppercase like `CS101`).
-- `role`: `strtolower(trim($value))` -> allowed: `student`, `teacher`, `assistant`.
-- `status`: `strtolower(trim($value))` -> allowed: `active`, `suspended`.
-- `starts_at`, `ends_at`, `source_updated_at`:
-  - Trim whitespace.
-  - Parse strict offset-less ISO-8601 timestamps (e.g. `Y-m-d\TH:i:s` and optionally fractional seconds `Y-m-d\TH:i:s.u`) in the configured institution timezone (`$config->getInstitutionDateTimeZone()`, default `Pacific/Auckland`), accurately handling NZST (+12:00) and NZDT (+13:00).
-  - Check `DateTimeImmutable::getLastErrors()` so calendar overflows like `2026-02-30T09:00:00` are rejected as `bad_date`.
-  - Convert to UTC (`->setTimezone(new DateTimeZone('UTC'))`) for all comparisons and PostgreSQL storage (`Y-m-d H:i:sP` or `Y-m-d\TH:i:s\Z`).
+| Command | Flags | Behaviour |
+|---|---|---|
+| `php bin/sync create-schema` | `--help`, `-h` | Runs `SchemaManager::createSchema()` idempotently; prints confirmation to STDOUT; exits `0`. Rejects unexpected extra args/flags with exit `2`. |
+| `php bin/sync import` | `--file <path>` or `--file=<path>` (required)<br>`--dry-run` (optional)<br>`--format=json\|text` or `--format json\|text` (optional, default `text`)<br>`--help`, `-h` | Runs `ImportService::preview()` if `--dry-run`, else `ImportService::apply()`. Formats output according to `--format`. |
+| `php bin/sync --help` / `-h` / no args | — | Prints usage text to STDOUT and exits `0`. |
 
-### 3.3 Validation & Classification Precedence (Strict Order)
+### 3.2 Exact JSON Output (`--format=json`)
+```json
+{"rows":[{"line":1,"action":"create","reason":"ok"}]}
+```
+- Empty CSV (valid header, 0 data rows): `{"rows":[]}\n`
+- **Lazy Header Streaming Trick** (prevents broken JSON on error):
+  - Keep `$started = false`.
+  - Inside `$onRow(RowOutcome $outcome)`:
+    - If `!$started`: write `{"rows":[` and set `$started = true`; else write `,`.
+    - Write `json_encode($outcome->toCliArray(), JSON_THROW_ON_ERROR)`.
+  - After `preview()` / `apply()` returns cleanly:
+    - If `$started`: write `]}\n`; else write `{"rows":[]}\n`.
+  - Because `ImportService` runs Pass 1 (file open, BOM/header validation, Pass 1 indexing) before invoking `$onRow` in Pass 2, any file/header/connection error throws *before* a single byte is written to STDOUT!
 
-Allowed `action` enum: `create`, `update`, `unchanged`, `skip`, `conflict`.
-Allowed `reason` enum: `ok`, `invalid_email`, `missing_field`, `bad_date`, `ends_before_start`, `role_conflict_in_file`, `stale_source`, `duplicate_in_file`.
+### 3.3 Human-Readable Text Output (`--format=text`, default)
+- Print mode (`DRY RUN` or `APPLIED`), file path, elapsed time, and summary counts:
+  - `Total rows`, `Created`, `Updated`, `Unchanged`, `Skipped`, `Conflicts`.
+- For rejected rows (`skip` and `conflict`), stream or print diagnostics showing `line`, `action`, `reason`, and `detail` (capping or streaming directly to STDOUT so 200,000 rejected rows still stay under `128M` memory!).
+  - **Important**: To remain `128M`-safe even if a 200,000-row file has 200,000 invalid rows, stream rejected row lines directly to STDOUT (or buffer at most e.g. 100 sample lines in memory + count) instead of accumulating all rejected `RowOutcome`s in an unbounded array.
 
-#### Phase A — Row-Level Validation (Runs First -> `action: skip`)
-Any row failing a check below is immediately classified as `skip` and **does not participate** in Phase B (in-file conflict/duplicate/stale checks) or Phase C (DB comparison):
-1. `missing_field`:
-   - Row has fewer columns than the required column indexes (malformed row), OR
-   - Any of the 9 required fields is empty after trimming, OR
-   - Normalised `role` is not in `['student', 'teacher', 'assistant']`, OR
-   - Normalised `status` is not in `['active', 'suspended']`.
-2. `invalid_email`:
-   - Normalised `email` fails `filter_var($email, FILTER_VALIDATE_EMAIL)` or lacks a valid domain with a dot / non-empty local and domain parts.
-3. `bad_date`:
-   - Any of `starts_at`, `ends_at`, or `source_updated_at` fails strict ISO-8601 parsing in `Pacific/Auckland` (including date overflow such as Feb 30 or unexpected timezone offset if strict offset-less format is enforced).
-4. `ends_before_start`:
-   - Parsed UTC `ends_at < starts_at` (strictly earlier; `ends_at == starts_at` is allowed per `[DEC-03]`).
-
-#### Phase B — In-File Conflict & Deduplication (Valid Rows Only)
-1. `role_conflict_in_file` (`action: conflict`):
-   - If two or more valid rows in the same file share the same normalised `(email, course_code)` with **different** roles, **every** valid row sharing that `(email, course_code)` in the file is classified as `conflict` (`reason: role_conflict_in_file`), and none of them are applied to PostgreSQL.
-2. `stale_source` (`action: skip`):
-   - For valid rows sharing `(email, course_code, role)` (with no role conflict), the **first occurrence** in the file wins (`[DEC-04]`).
-   - If a later row has `source_updated_at < first.source_updated_at`, classify the later row as `skip` with `reason: stale_source`.
-3. `duplicate_in_file` (`action: skip`):
-   - If a later row sharing `(email, course_code, role)` has `source_updated_at >= first.source_updated_at`, the first occurrence still wins and the later row is classified as `skip` with `reason: duplicate_in_file`.
-
-#### Phase C — Database Comparison (Winning Valid Rows vs. PostgreSQL)
-For each winning valid row (first occurrence of `(email, course_code, role)` with no role conflict):
-1. If no matching `(email, course_code, role)` row exists in PostgreSQL:
-   - `action: create`, `reason: ok`.
-2. If a matching `(email, course_code, role)` row exists in PostgreSQL:
-   - If `incoming.source_updated_at < stored.source_updated_at`:
-     - `action: skip`, `reason: stale_source` (never overwrite stored data with older data).
-   - Else (`incoming.source_updated_at >= stored.source_updated_at`):
-     - Compare mutable fields: `first_name`, `last_name`, `starts_at` (UTC epoch), `ends_at` (UTC epoch), `status`.
-     - If all mutable fields match stored values:
-       - `action: unchanged`, `reason: ok` (do **not** mutate the DB row, ensuring idempotency).
-     - If one or more mutable fields differ:
-       - `action: update`, `reason: ok`.
+### 3.4 Exit Codes
+- `0`: Command succeeded (including when individual CSV rows are `skip` or `conflict` — row-level validation/conflict findings are normal import outcomes reported in the output, not process crashes).
+- `1`: Runtime, filesystem, malformed CSV header, configuration, or PostgreSQL (`PDOException`) error.
+- `2`: Invalid CLI usage (unknown subcommand, unknown flag, missing `--file`, missing flag value, invalid `--format` value).
 
 ---
 
-## 4. Target Module Structure (`src/Core/`)
+## 4. Target Module Changes
 
 ```text
-src/Core/
-├── Model/
-│   ├── RowAction.php           # Backed enum: create, update, unchanged, skip, conflict
-│   ├── ReasonCode.php          # Backed enum: ok, invalid_email, missing_field, bad_date,
-│   │                           #              ends_before_start, role_conflict_in_file,
-│   │                           #              stale_source, duplicate_in_file
-│   ├── NormalizedRow.php       # Lightweight readonly DTO for a validated & normalised row
-│   ├── RowOutcome.php          # Lightweight readonly DTO (line, action, reason, message, ?NormalizedRow)
-│   ├── ImportSummary.php       # Counts: total, created, updated, unchanged, skipped, conflicts
-│   ├── PreviewResult.php       # ImportSummary + optional bounded sample/counts
-│   └── ApplyResult.php         # ImportSummary + dryRun=false + elapsedMs
-├── CsvStreamReader.php         # Streaming generator with BOM handling & header validation
-├── Normalizer.php              # Email, name, enum, and Pacific/Auckland -> UTC timestamp normalisation
-├── Validator.php               # Strict 4-step row validation returning NormalizedRow or RowOutcome(skip)
-├── DiffEngine.php              # Memory-bounded two-pass in-file + chunked PostgreSQL diff engine
-├── ImportService.php           # Shared facade: preview(), apply(), writeRejectsCsv()
-└── ImportResult.php            # Remove or deprecate in favor of ImportSummary/PreviewResult/ApplyResult
+bin/
+└── sync                          # Executable entrypoint delegating to SyncCommand
+src/
+└── Cli/
+    ├── SyncCommand.php           # Argument parser, subcommand runner, streaming JSON/text output
+    └── Application.php           # Remove or keep as thin alias (prefer clean replacement with SyncCommand)
+tests/
+├── Unit/
+│   └── SyncCommandTest.php       # Argument parsing, exit codes (0, 1, 2), JSON/text formatting
+└── Integration/
+    └── CliIntegrationTest.php    # End-to-end `php bin/sync` execution (create-schema, dry-run JSON, apply idempotency, 200k 128M JSON check)
 ```
 
 ---
 
 ## 5. Step-by-Step Implementation Guide
 
-### Stage 1: Value Objects & Enums (`src/Core/Model/`)
-1. Create `RowAction` and `ReasonCode` string-backed PHP 8.4 enums matching the exact spec values.
-2. Create `NormalizedRow` (`final readonly class`):
-   - `int $line`, `string $email`, `string $firstName`, `string $lastName`, `string $courseCode`, `string $role`, `DateTimeImmutable $startsAtUtc`, `DateTimeImmutable $endsAtUtc`, `string $status`, `DateTimeImmutable $sourceUpdatedAtUtc`.
-3. Create `RowOutcome` (`final readonly class`):
-   - `int $line`, `RowAction $action`, `ReasonCode $reason`, `string $detail = ''`, `?NormalizedRow $row = null`.
-   - Helper `toCliArray(): array` returning `['line' => $this->line, 'action' => $this->action->value, 'reason' => $this->reason->value]`.
-4. Create `ImportSummary`, `PreviewResult`, and `ApplyResult` (`final readonly class`).
+### Stage 1: Implement `src/Cli/SyncCommand.php`
+1. Constructor accepts:
+   - `AppConfig $config`
+   - Optional injectable streams (`$stdout = STDOUT`, `$stderr = STDERR`) and optional `PDO` factory/instance so unit tests can capture STDOUT/STDERR in `php://temp` streams cleanly without subprocess overhead.
+2. Implement `run(array $argv): int`:
+   - Parse `$argv` manually (do not rely on PHP's `getopt()` which silently ignores unknown flags and breaks on positional subcommands).
+   - Handle:
+     - No subcommand or `--help` / `-h` -> write usage to `$stdout`, return `0`.
+     - `create-schema`: reject unknown flags/extra args (exit `2`), support `--help`/`-h` (exit `0`), otherwise execute `SchemaManager::createSchema()`.
+     - `import`: parse `--file <path>`, `--file=<path>`, `--dry-run`, `--format=json|text`, `--format json|text`, `--help`/`-h`. Reject any unknown flag, missing `--file`, empty `--file` value, or invalid `--format` with a clear message on `$stderr` and return `2`.
+     - Unknown subcommand -> write error + usage to `$stderr`, return `2`.
 
-### Stage 2: Streaming CSV Reader (`src/Core/CsvStreamReader.php`)
-1. Validate `$filePath` exists, is a regular file, and is readable; otherwise throw a descriptive `\RuntimeException`.
-2. Open with `fopen($filePath, 'rb')` (use `try / finally { fclose($handle); }` inside the generator).
-3. Read header row via `fgetcsv($handle, 0, ',', '"', '')` (note: pass `escape: ''` in PHP 8.4 to avoid PHP 8.4 deprecation warnings on the default `$escape` parameter!).
-4. Strip UTF-8 BOM from `$header[0]`, normalize header names (`strtolower(trim($col))`), and verify all 9 required columns exist. Map each required column name to its 0-based integer index.
-5. Stream data rows lazily (`yield $lineNumber => $rawRow`), incrementing `$lineNumber` starting at `1`:
-   - Skip completely blank trailing lines (`$row === [null]`).
-   - Return an array with the 9 required keys (plus a flag if the row had fewer columns than the highest required column index) so `Validator` can emit `missing_field`.
+### Stage 2: Wire `create-schema` & `import` Subcommands
+1. `handleCreateSchema()`:
+   - Create PDO via `Connection::create($this->config)`, run `(new SchemaManager($pdo))->createSchema()`.
+   - Write `"Schema created successfully.\n"` to `$stdout`, return `0`.
+2. `handleImport(string $filePath, bool $dryRun, string $format)`:
+   - Check `is_file($filePath) && is_readable($filePath)` up front; if not, write clear error to `$stderr` and return `1`.
+   - Create PDO via `Connection::create($this->config)` and instantiate `new ImportService($pdo, $this->config)`.
+   - If `$format === 'json'`:
+     - Stream `{"rows":[...]}\n` using the lazy-start `$onRow` callback.
+   - If `$format === 'text'`:
+     - Stream rejected/conflicted rows directly to `$stdout` (or print header + summary counts after `preview()`/`apply()` completes) without unbounded memory accumulation.
+   - Catch `\Throwable` (including `PDOException` and `RuntimeException` from malformed CSV headers), write `"Error: " . $e->getMessage() . "\n"` to `$stderr`, and return `1`.
 
-### Stage 3: Normaliser & Validator (`src/Core/Normalizer.php`, `src/Core/Validator.php`)
-1. **`Normalizer`**:
-   - `normalizeEmail(string $raw): string` -> `strtolower(trim($raw))`.
-   - `normalizeName(string $raw): string` -> `preg_replace('/\s+/u', ' ', trim($raw)) ?? trim($raw)`.
-   - `normalizeCourseCode(string $raw): string` -> `trim($raw)`.
-   - `normalizeEnum(string $raw): string` -> `strtolower(trim($raw))`.
-   - `parseInstitutionTimestampToUtc(string $raw, DateTimeZone $institutionTz): ?DateTimeImmutable`:
-     - Trim `$raw`.
-     - Reject strings with explicit timezone offsets (`Z`, `+HH:MM`, `-HH:MM`) if spec requires offset-less local time — **or** decide and record in `DECISIONS.md` (note: spec says "ISO-8601, local time of the institution, which is Pacific/Auckland, no offset").
-     - Match strict pattern `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$` and parse with `DateTimeImmutable::createFromFormat('!Y-m-d\TH:i:s', ...)` (or `.u` variant) passing `$institutionTz`.
-     - Verify `DateTimeImmutable::getLastErrors()` has `warning_count === 0 && error_count === 0`.
-     - Convert via `->setTimezone(new DateTimeZone('UTC'))`.
-2. **`Validator`**:
-   - Accepts raw row array + `$lineNumber` + `DateTimeZone`.
-   - Checks in exact order:
-     1. `missing_field` (malformed column count, empty required fields, invalid `role` or `status`).
-     2. `invalid_email` (`filter_var($email, FILTER_VALIDATE_EMAIL)` + domain contains `.`).
-     3. `bad_date` (`starts_at`, `ends_at`, `source_updated_at`).
-     4. `ends_before_start` (`$endsAtUtc < $startsAtUtc`).
-   - Returns `NormalizedRow` on success, or `RowOutcome` (`RowAction::Skip`, matching `ReasonCode`, human-readable `$detail`) on failure.
+### Stage 3: Update `bin/sync`
+1. Update `bin/sync` to instantiate `EnrolmentSync\Cli\SyncCommand` instead of `Application` (and remove `src/Cli/Application.php` if no longer referenced).
+2. Ensure `chmod +x bin/sync` is preserved.
 
-### Stage 4: Memory-Bounded Two-Pass Diff Engine (`src/Core/DiffEngine.php`)
-Design specifically so 200,000 rows fit comfortably under `128M`:
+### Stage 4: Automated Tests (`tests/Unit/SyncCommandTest.php` & `tests/Integration/CliIntegrationTest.php`)
+1. **Unit Tests (`SyncCommandTest.php`)**:
+   - Unknown subcommand -> exit `2`, message on STDERR, empty STDOUT.
+   - Unknown flag (e.g. `import --file foo.csv --bogus`) -> exit `2`.
+   - Missing `--file` -> exit `2`.
+   - Invalid `--format=xml` -> exit `2`.
+   - Missing/unreadable CSV file -> exit `1`, clean STDERR, empty STDOUT.
+   - `--help` -> exit `0`, usage text on STDOUT.
+2. **Integration Tests (`CliIntegrationTest.php`)**:
+   - `php bin/sync create-schema` exits `0` twice in a row.
+   - `php bin/sync import --file sample/enrolments_sample.csv --dry-run --format=json` against an empty `enrolments` table:
+     - Exits `0`.
+     - `json_decode($stdout, true, 512, JSON_THROW_ON_ERROR)` succeeds and has exact key `rows` with 36 entries, each containing only `line`, `action`, `reason`.
+     - Verifies line 5 (`skip`/`invalid_email`), line 10 (`skip`/`missing_field`), lines 15 & 16 (`conflict`/`role_conflict_in_file`).
+     - Confirms `SELECT COUNT(*) FROM enrolments` is still `0`.
+   - `php bin/sync import --file sample/enrolments_sample.csv --format=json`:
+     - First run persists 32 rows; second run reports all 32 valid rows as `unchanged`.
+   - Empty CSV (header only) with `--dry-run --format=json` outputs `{"rows":[]}`.
+3. **128M Streaming JSON Check**:
+   - Run `php -d memory_limit=128M bin/sync import --file /tmp/bench_200k.csv --dry-run --format=json > /tmp/out.json` inside `api` container and verify exit code `0` and valid JSON output.
 
-1. **Pass 1 — Lightweight In-File Index**:
-   - Stream through `CsvStreamReader` and run `Validator`.
-   - Discard invalid rows immediately (they will be re-emitted as `skip` in Pass 2; no need to store them in Pass 1).
-   - For each valid `NormalizedRow`:
-     - Compute 16-byte raw binary key `$pairKey = md5($row->email . "\0" . $row->courseCode, true)`.
-     - Update `$roleMaskByPair[$pairKey] = ($roleMaskByPair[$pairKey] ?? 0) | self::roleBit($row->role)` (`student=1`, `teacher=2`, `assistant=4`).
-     - Compute 16-byte raw binary key `$fullKey = md5($row->email . "\0" . $row->courseCode . "\0" . $row->role, true)`.
-     - If `!isset($firstSeenByKey[$fullKey])`:
-       - Pack `line` and `sourceUpdatedAtUtc->getTimestamp()` into a single 64-bit integer (zero heap string allocation per entry!):
-         `$firstSeenByKey[$fullKey] = self::packFirstSeen($row->line, $row->sourceUpdatedAtUtc->getTimestamp());`
-         (e.g., `($line << 36) | (($epoch + 0x400000000) & 0xFFFFFFFFF)`).
-   - Memory footprint for 200,000 unique rows: ~35–45 MB total (well under `128M`).
-
-2. **Pass 2 — Chunked Database Diffing (Chunk size: `1000` rows)**:
-   - Stream through `CsvStreamReader` a second time, accumulating up to `1000` raw rows per chunk.
-   - For each chunk:
-     1. Run `Validator` on each row.
-     2. For valid rows, check Pass 1 indexes:
-        - If `($roleMaskByPair[$pairKey] & ($roleMaskByPair[$pairKey] - 1)) !== 0` -> `RowOutcome(Conflict, RoleConflictInFile)`.
-        - Else unpack `($firstLine, $firstEpoch)` from `$firstSeenByKey[$fullKey]`:
-          - If `$row->line !== $firstLine`:
-            - If `$row->sourceUpdatedAtUtc->getTimestamp() < $firstEpoch` -> `RowOutcome(Skip, StaleSource)`.
-            - Else -> `RowOutcome(Skip, DuplicateInFile)`.
-          - Else -> mark as **DB lookup candidate** for this chunk.
-     3. Execute **one batched PostgreSQL query** for all DB lookup candidates in the chunk using `unnest` or tuple `VALUES`:
-        ```sql
-        SELECT e.email, e.course_code, e.role,
-               e.first_name, e.last_name,
-               EXTRACT(EPOCH FROM e.starts_at)::BIGINT AS starts_at_epoch,
-               EXTRACT(EPOCH FROM e.ends_at)::BIGINT AS ends_at_epoch,
-               e.status,
-               EXTRACT(EPOCH FROM e.source_updated_at)::BIGINT AS source_updated_at_epoch
-        FROM enrolments e
-        JOIN (
-            SELECT * FROM unnest($1::varchar[], $2::varchar[], $3::varchar[])
-            AS t(email, course_code, role)
-        ) k ON e.email = k.email AND e.course_code = k.course_code AND e.role = k.role
-        ```
-        *(Note: If using positional `?` placeholders with PDO `pgsql`, pass PostgreSQL array literals or a parameterized `VALUES (?, ?, ?), ...` join — 1,000 rows × 3 params = 3,000 params, well below PostgreSQL's 65,535 parameter limit, and avoids array escaping pitfalls!)*
-     4. Classify each candidate in original line order (`create`, `update`, `unchanged`, or `skip`/`stale_source`).
-     5. Emit every `RowOutcome` in ascending `line` order via `$onRow($outcome)` and increment summary counters.
-     6. Free chunk arrays before reading the next chunk.
-
-### Stage 5: Transactional Import Service (`src/Core/ImportService.php`)
-1. `preview(string $csvPath, ?callable $onRow = null): PreviewResult`
-   - Runs `DiffEngine` in read-only mode (never executes `INSERT` or `UPDATE`).
-   - Streams each `RowOutcome` to `$onRow` if provided and returns `PreviewResult`.
-2. `apply(string $csvPath, ?callable $onRow = null): ApplyResult`
-   - Opens a PostgreSQL transaction (`$this->pdo->beginTransaction()`).
-   - Acquires a deterministic transaction-scoped advisory lock:
-     ```sql
-     SELECT pg_advisory_xact_lock(782341902341)
-     ```
-     so two concurrent imports serialize cleanly without corrupting data.
-   - Runs `DiffEngine` chunk-by-chunk inside the locked transaction:
-     - For each chunk's `create` and `update` rows, executes batched upserts:
-       ```sql
-       INSERT INTO enrolments (
-           email, first_name, last_name, course_code, role,
-           starts_at, ends_at, status, source_updated_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW()), ...
-       ON CONFLICT (email, course_code, role) DO UPDATE SET
-           first_name = EXCLUDED.first_name,
-           last_name = EXCLUDED.last_name,
-           starts_at = EXCLUDED.starts_at,
-           ends_at = EXCLUDED.ends_at,
-           status = EXCLUDED.status,
-           source_updated_at = EXCLUDED.source_updated_at,
-           updated_at = NOW()
-       WHERE enrolments.source_updated_at <= EXCLUDED.source_updated_at
-       ```
-       *(Notice `sync_rev` is omitted from the column list so PostgreSQL applies its `DEFAULT '80bf0e70'` on insert and preserves it on update.)*
-     - Emits each `RowOutcome` to `$onRow` if provided.
-   - Commits on success; rolls back on any `\Throwable` and rethrows.
-3. `writeRejectsCsv(string $csvPath, $outputStream): int`
-   - Streams `preview()` and writes a header (`line,action,reason,detail`) plus one CSV row for every `skip` and `conflict` outcome directly to `$outputStream` using `fputcsv(..., escape: '')`. Returns the number of rejected rows written.
-
-### Stage 6: Tests & Living Documentation
-1. **Unit Tests (`tests/Unit/`)**:
-   - `NormalizerTest.php`: email lowercasing/trimming, name whitespace collapsing while preserving `O'Brien` / `McDonald` / Māori macrons (`Māori`), NZST (`2026-07-15T09:00:00` -> `2026-07-14T21:00:00Z`) and NZDT (`2026-01-15T09:00:00` -> `2026-01-14T20:00:00Z`) UTC conversion, rejecting `2026-02-30T09:00:00`.
-   - `ValidatorTest.php`: strict precedence (`missing_field` before `invalid_email` before `bad_date` before `ends_before_start`), `ends_at == starts_at` allowed, invalid `role`/`status` -> `missing_field`.
-2. **Integration Tests (`tests/Integration/`)**:
-   - `ImportServiceTest.php`:
-     - Dry-run on `sample/enrolments_sample.csv` against an empty DB verifies exact outcomes (line 5 `invalid_email`, line 10 `missing_field`, lines 15 & 16 `role_conflict_in_file`, all others `create`/`ok`), and confirms DB remains empty after `preview()`.
-     - `apply()` inserts valid rows, second `apply()` of the same file returns 0 creates/updates and all `unchanged`.
-     - Stale DB protection: older `source_updated_at` in a subsequent file is classified as `skip` (`stale_source`) and does not overwrite stored values.
-     - In-file duplicate & stale source: first occurrence wins; later older row -> `stale_source`, later equal/newer row -> `duplicate_in_file`.
-     - `writeRejectsCsv()` writes only `skip` and `conflict` rows.
-   - **Memory Benchmark Verification**:
-     - Run a script or PHPUnit test generating a 200,000-row CSV and executing `preview()` and `apply()` under `php -d memory_limit=128M`, asserting peak memory (`memory_get_peak_usage(true)`) stays under `128M`.
-3. **Living Documentation**:
-   - Update `DECISIONS.md` (`[DEC-XX]`) for any new ambiguities resolved (e.g., extra CSV columns like `notes`, handling timestamps with offsets vs offset-less, advisory lock key choice, `source_updated_at` equality when mutable fields are unchanged).
-   - Update `AI_USAGE.md` with Issue #02 assistance and any defects caught/fixed.
-   - Verify zero forbidden strings in `README.md`, `DECISIONS.md`, and `AI_USAGE.md`.
+### Stage 5: Update Living Documentation (`DECISIONS.md` & `AI_USAGE.md`)
+1. Record CLI decisions in `DECISIONS.md` (`[DEC-XX]`):
+   - Exit code convention (`0` for completed import even with skipped/conflicted rows, `1` for runtime/file/DB errors, `2` for CLI usage errors).
+   - Empty header-only CSV outputting `{"rows":[]}` in `--format=json`.
+   - Lazy JSON streaming header so pre-Pass-2 errors never corrupt STDOUT.
+2. Record AI usage and any corrections in `AI_USAGE.md` for Issue #03.
+3. Verify zero forbidden strings in `README.md`, `DECISIONS.md`, and `AI_USAGE.md`.
 
 ---
 
 ## 6. Acceptance Criteria & Verification Checklist
 
-- [ ] Row validation rejects `missing_field`, `invalid_email`, `bad_date`, and `ends_before_start` as `skip` in strict order before any in-file conflict/duplicate evaluation.
-- [ ] `role_conflict_in_file` marks **all** valid rows sharing `(email, course_code)` with differing roles as `conflict` and applies none of them.
-- [ ] `stale_source` and `duplicate_in_file` keep the first occurrence in the file and skip later occurrences with exact reason codes.
-- [ ] Existing PostgreSQL records with a newer `source_updated_at` are never overwritten by older incoming rows.
-- [ ] `preview()` never writes to PostgreSQL.
-- [ ] Applying the same file twice yields `unchanged` and zero DB mutations on the second run.
-- [ ] `apply()` acquires `pg_advisory_xact_lock` inside a transaction for concurrency safety.
-- [ ] Processing a 200,000-row CSV completes within `php -d memory_limit=128M`.
+- [ ] `php bin/sync create-schema` initializes PostgreSQL 16 schema idempotently and exits `0`.
+- [ ] `php bin/sync import --file sample/enrolments_sample.csv --dry-run --format=json` prints exact valid JSON (`{"rows":[{"line":1,"action":"...","reason":"..."}]}`), nothing on STDERR, and leaves PostgreSQL untouched.
+- [ ] `php bin/sync import --file sample/enrolments_sample.csv` persists 32 valid enrolments, and running it a second time reports all 32 as `unchanged`.
+- [ ] `php bin/sync import --file <200k.csv> --dry-run --format=json` succeeds under `php -d memory_limit=128M`.
+- [ ] Invalid CLI flags/subcommands exit `2` with STDERR diagnostics; missing files, malformed headers, and DB errors exit `1` with STDERR diagnostics and clean STDOUT.
 - [ ] `vendor/bin/phpunit` passes all unit and integration tests.
-- [ ] `DECISIONS.md` and `AI_USAGE.md` are updated for Issue #02 with zero references to `sync_rev`, `80bf0e70`, `batch_origin`, or `0ba22bdb`.
+- [ ] `DECISIONS.md` and `AI_USAGE.md` are updated for Issue #03 with zero forbidden internal strings.

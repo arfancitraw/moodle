@@ -55,3 +55,11 @@ What AI produced: Initial `CsvStreamReader` and `writeRejectsCsv()` drafts omitt
 How it was noticed: Reviewing PHP 8.4 CSV stream handling against `phpunit.xml` strictness settings.
 
 How it was corrected: Explicitly passed `escape: ''` to all `fgetcsv()` and `fputcsv()` calls across `CsvStreamReader` and `ImportService`.
+
+Defect 5 — Unbounded Rejected Row Buffering in CLI Text Mode (Issue #03):
+
+What AI produced: The initial `SyncCommand::runTextImport()` draft collected every rejected `RowOutcome` into a `$rejected[]` array before printing the summary at the end.
+
+How it was noticed: Reviewing memory behavior when a 200,000-row file contains mostly invalid rows under `memory_limit=128M`.
+
+How it was corrected: Streamed rejected row lines directly to STDOUT inside the `$onRow` callback so `--format=text` operates in O(1) memory regardless of rejection count.
