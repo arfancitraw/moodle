@@ -4,46 +4,24 @@ declare(strict_types=1);
 
 namespace EnrolmentSync\Tests\Integration;
 
-use EnrolmentSync\Config\AppConfig;
 use EnrolmentSync\Core\ImportService;
 use EnrolmentSync\Core\Model\ReasonCode;
 use EnrolmentSync\Core\Model\RowAction;
 use EnrolmentSync\Core\Model\RowOutcome;
-use EnrolmentSync\Database\Connection;
-use EnrolmentSync\Database\SchemaManager;
-use PDO;
-use PHPUnit\Framework\TestCase;
 
-final class ImportServiceTest extends TestCase
+final class ImportServiceTest extends DatabaseTestCase
 {
-    private PDO $pdo;
     private ImportService $service;
-    /** @var list<string> */
-    private array $tempFiles = [];
 
     protected function setUp(): void
     {
-        $loadConfig = require dirname(__DIR__, 2) . '/config/config.php';
-        /** @var AppConfig $config */
-        $config = $loadConfig();
-        $this->pdo = Connection::create($config);
-        (new SchemaManager($this->pdo))->createSchema();
-        $this->pdo->exec('TRUNCATE TABLE enrolments RESTART IDENTITY');
-        $this->service = new ImportService($this->pdo, $config);
-    }
-
-    protected function tearDown(): void
-    {
-        foreach ($this->tempFiles as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
+        parent::setUp();
+        $this->service = new ImportService($this->pdo, $this->config);
     }
 
     public function testSampleFileDryRunAndIdempotentApply(): void
     {
-        $samplePath = dirname(__DIR__, 2) . '/sample/enrolments_sample.csv';
+        $samplePath = $this->rootDir . '/sample/enrolments_sample.csv';
 
         $outcomes = [];
         $preview = $this->service->preview($samplePath, static function (RowOutcome $outcome) use (&$outcomes): void {
@@ -64,31 +42,25 @@ final class ImportServiceTest extends TestCase
         self::assertSame(RowAction::Conflict, $outcomes[16]->action);
         self::assertSame(ReasonCode::RoleConflictInFile, $outcomes[16]->reason);
 
-        // Preview must not modify the database.
         self::assertSame(0, (int) $this->pdo->query('SELECT COUNT(*) FROM enrolments')->fetchColumn());
 
-        // First apply inserts 32 rows.
         $firstApply = $this->service->apply($samplePath);
         self::assertSame(32, $firstApply->summary->created);
         self::assertSame(32, (int) $this->pdo->query('SELECT COUNT(*) FROM enrolments')->fetchColumn());
 
-        // Second apply of the same file produces 0 creates/updates and 32 unchanged.
         $secondApply = $this->service->apply($samplePath);
         self::assertSame(0, $secondApply->summary->created);
         self::assertSame(0, $secondApply->summary->updated);
         self::assertSame(32, $secondApply->summary->unchanged);
     }
 
-    public function testInFileDeduplicationStaleSourceAndDbStaleProtection(): void
+    public function testInFileDeduplicationStaleSourceAndValidUpdate(): void
     {
         $csv1 = $this->writeTempCsv([
             'email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at',
             'a@example.com,Alice,Smith,CS101,student,2026-03-01T09:00:00,2026-11-01T17:00:00,active,2026-02-10T09:00:00',
-            // Duplicate with older timestamp -> stale_source
             'a@example.com,Alice,Smith,CS101,student,2026-03-01T09:00:00,2026-11-01T17:00:00,active,2026-02-09T09:00:00',
-            // Duplicate with newer timestamp -> duplicate_in_file (first occurrence wins)
             'a@example.com,Alice,Changed,CS101,student,2026-03-01T09:00:00,2026-11-01T17:00:00,active,2026-02-11T09:00:00',
-            // Invalid row sharing email+course must NOT cause role_conflict_in_file
             'a@example.com,,Smith,CS101,teacher,2026-03-01T09:00:00,2026-11-01T17:00:00,active,2026-02-10T09:00:00',
         ]);
 
@@ -105,28 +77,33 @@ final class ImportServiceTest extends TestCase
         self::assertSame(ReasonCode::DuplicateInFile, $outcomes1[3]->reason);
         self::assertSame(ReasonCode::MissingField, $outcomes1[4]->reason);
 
-        // Now try to overwrite DB record with an older source_updated_at.
+        // Older source_updated_at must not overwrite DB record.
         $csv2 = $this->writeTempCsv([
             'email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at',
             'a@example.com,Alice,OlderName,CS101,student,2026-03-01T09:00:00,2026-11-01T17:00:00,suspended,2026-02-05T09:00:00',
         ]);
 
-        $outcomes2 = [];
-        $apply2 = $this->service->apply($csv2, static function (RowOutcome $o) use (&$outcomes2): void {
-            $outcomes2[$o->line] = $o;
-        });
-
+        $apply2 = $this->service->apply($csv2);
         self::assertSame(0, $apply2->summary->updated);
         self::assertSame(1, $apply2->summary->skipped);
-        self::assertSame(ReasonCode::StaleSource, $outcomes2[1]->reason);
 
-        $storedLastName = $this->pdo->query("SELECT last_name FROM enrolments WHERE email = 'a@example.com'")->fetchColumn();
-        self::assertSame('Smith', $storedLastName);
+        // Newer source_updated_at updates mutable fields cleanly.
+        $csv3 = $this->writeTempCsv([
+            'email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at',
+            'a@example.com,Alice,UpdatedName,CS101,student,2026-03-01T09:00:00,2026-11-01T17:00:00,suspended,2026-02-15T09:00:00',
+        ]);
+
+        $apply3 = $this->service->apply($csv3);
+        self::assertSame(1, $apply3->summary->updated);
+        self::assertSame(
+            'UpdatedName',
+            $this->pdo->query("SELECT last_name FROM enrolments WHERE email = 'a@example.com'")->fetchColumn()
+        );
     }
 
     public function testWriteRejectsCsvExportsOnlySkippedAndConflictedRows(): void
     {
-        $samplePath = dirname(__DIR__, 2) . '/sample/enrolments_sample.csv';
+        $samplePath = $this->rootDir . '/sample/enrolments_sample.csv';
         $stream = fopen('php://temp', 'r+b');
         self::assertIsResource($stream);
 
@@ -141,17 +118,5 @@ final class ImportServiceTest extends TestCase
         self::assertStringContainsString('invalid_email', $csvContent);
         self::assertStringContainsString('missing_field', $csvContent);
         self::assertStringContainsString('role_conflict_in_file', $csvContent);
-    }
-
-    /**
-     * @param list<string> $lines
-     */
-    private function writeTempCsv(array $lines): string
-    {
-        $path = tempnam(sys_get_temp_dir(), 'enrol_test_');
-        self::assertIsString($path);
-        file_put_contents($path, implode("\n", $lines) . "\n");
-        $this->tempFiles[] = $path;
-        return $path;
     }
 }

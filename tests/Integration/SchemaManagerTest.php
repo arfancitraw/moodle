@@ -4,24 +4,10 @@ declare(strict_types=1);
 
 namespace EnrolmentSync\Tests\Integration;
 
-use EnrolmentSync\Config\AppConfig;
-use EnrolmentSync\Database\Connection;
 use EnrolmentSync\Database\SchemaManager;
-use PDO;
-use PHPUnit\Framework\TestCase;
 
-final class SchemaManagerTest extends TestCase
+final class SchemaManagerTest extends DatabaseTestCase
 {
-    private PDO $pdo;
-
-    protected function setUp(): void
-    {
-        $loadConfig = require dirname(__DIR__, 2) . '/config/config.php';
-        /** @var AppConfig $config */
-        $config = $loadConfig();
-        $this->pdo = Connection::create($config);
-    }
-
     public function testCreateSchemaIsIdempotentAndSetsUtcTimezone(): void
     {
         $timezone = $this->pdo->query('SHOW TIME ZONE')->fetchColumn();
