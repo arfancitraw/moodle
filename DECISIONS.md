@@ -1,0 +1,95 @@
+Architectural & Domain Decisions
+
+This document captures every ambiguity identified in the Enrolment Sync specification and records the technical and domain decisions made throughout development. Every issue updates this log as edge cases and design trade-offs are resolved.
+
+Decision Log
+
+[DEC-01] Shared Core Architecture Across CLI, HTTP API, Web UI, and MCP (Issue #01)
+
+Context / Ambiguity: The brief requires a Web UI, CLI, small HTTP API, and optional stdio MCP server sharing one import core, without prescribing framework or IPC boundaries.
+
+Options Considered:
+
+Invoking the CLI binary (bin/sync) via shell subprocess from the HTTP API and MCP server.
+
+Implementing a pure PHP 8.4 domain service (EnrolmentSync\Core\ImportService) invoked directly in-process by CLI, HTTP controllers, and the MCP server.
+
+Decision & Rationale: Chose option 2 (in-process shared ImportService). Direct invocation avoids shell-escaping vulnerabilities, eliminates subprocess startup overhead, provides typed domain objects for HTTP/MCP responses, and keeps streaming memory bounds predictable.
+
+[DEC-02] Email and Display Name Normalisation Rules (Issue #02)
+
+Context / Ambiguity: The brief states "Normalise display names before saving" and "Email addresses identify people. Store them normalised", without defining exact string transformations.
+
+Options Considered:
+
+Force Title Case (mb_convert_case(..., MB_CASE_TITLE)) on first_name and last_name.
+
+Trim outer whitespace and collapse consecutive internal whitespace into a single space while preserving authentic character casing and Unicode diacritics (such as Māori macrons common in New Zealand institutions), while trimming and lowercasing email.
+
+Decision & Rationale: Chose option 2. Forced Title Case corrupts names like McDonald, O'Connor, van der Berg, or de Silva. Collapsing internal whitespace and trimming handles messy SIS exports cleanly while respecting legitimate name casing.
+
+[DEC-03] Boundary Equality for starts_at and ends_at (Issue #02)
+
+Context / Ambiguity: Reason code ends_before_start specifies rejecting rows where ends_at precedes starts_at, leaving ends_at == starts_at unspecified.
+
+Options Considered:
+
+Reject ends_at <= starts_at.
+
+Reject only strict ends_at < starts_at, allowing zero-duration single-day/instantaneous enrolments (ends_at == starts_at).
+
+Decision & Rationale: Chose option 2 (ends_at < starts_at triggers ends_before_start), matching the literal wording "ends before start" while allowing same-timestamp single-session enrolments.
+
+[DEC-04] Tie-Breaking Between duplicate_in_file and stale_source (Issue #02)
+
+Context / Ambiguity: For rows in the same file sharing (email, course_code, role), the brief specifies that the first occurrence wins, a later row with an older source_updated_at is stale_source, and a duplicate row is duplicate_in_file. It does not explicitly distinguish equal timestamps vs. newer timestamps on a later duplicate row.
+
+Options Considered:
+
+Classify later rows with source_updated_at < first.source_updated_at as stale_source, and later rows with source_updated_at >= first.source_updated_at as duplicate_in_file (with the first occurrence still winning per the rule "The first occurrence wins and the later row is skipped").
+
+Allow a later row with a newer source_updated_at to override an earlier row in the same file.
+
+Decision & Rationale: Chose option 1 to strictly satisfy the explicit CLI rule: "duplicate_in_file: a later row with the same email, course and role as an earlier row in the same file. The first occurrence wins and the later row is skipped."
+
+[DEC-05] Interaction Between role_conflict_in_file and Existing Database Records (Issue #02)
+
+Context / Ambiguity: Within a single file, rows sharing (email, course_code) with different roles are all marked conflict (role_conflict_in_file). What if a file contains a single valid row for (email, course_code) with role teacher, while PostgreSQL already has an active student enrolment for that same (email, course_code)?
+
+Options Considered:
+
+Allow multiple roles per (email, course_code) across separate imports, restricting role_conflict_in_file strictly to intra-file conflicts as named.
+
+Also flag cross-database role differences for the same (email, course_code) as conflict (or evaluate against the full reason code enum).
+
+Decision & Rationale: Chose option 1 for role_conflict_in_file because every available reason code in the brief (ok, invalid_email, missing_field, bad_date, ends_before_start, role_conflict_in_file, stale_source, duplicate_in_file) explicitly names role_conflict_in_file as an in-file condition, and unique identity on enrolments is (email, course_code, role).
+
+### [DEC-06] Repository Root Consolidation & Starter Layout (Issue #01)
+
+Context / Ambiguity: Starter files were provided under a nested `enrolment-sync/` directory, while engineering guidelines and reference docs sat at the repository root.
+
+Options Considered:
+- Keep all application files nested inside `enrolment-sync/`.
+- Consolidate starter assets (`sample/enrolments_sample.csv`, `docs/CONVENTIONS.md`, `docker-compose.yml`) to the repository root so `composer.json`, `bin/sync`, `src/`, `web/`, and `README.md` share a single root.
+
+Decision & Rationale: Consolidated to the repository root so `docker compose up`, `composer`, and `php bin/sync` work directly from the root without extra path prefixes.
+
+### [DEC-07] Database Password Environment Variable Alignment (Issue #01)
+
+Context / Ambiguity: The starter `docker-compose.yml` uses `DB_PASSWORD`, whereas some configuration specs refer to `DB_PASS`.
+
+Options Considered:
+- Standardize strictly on `DB_PASSWORD` or strictly on `DB_PASS`.
+- Standardize on `DB_PASSWORD` in `.env.example` and `docker-compose.yml`, while allowing `AppConfig::fromEnv()` to fall back to `DB_PASS` if `DB_PASSWORD` is unset.
+
+Decision & Rationale: Chose the fallback approach so both `docker-compose.yml` conventions and `DB_PASS`-based environments work seamlessly without hard-coding credentials.
+
+### [DEC-08] Custom PHP 8.4 Dockerfile for PostgreSQL PDO Support (Issue #01)
+
+Context / Ambiguity: The starter `docker-compose.yml` used `php:8.4-cli`, which does not include `pdo_pgsql` or `composer` by default.
+
+Options Considered:
+- Install `pdo_pgsql` at container startup on every run.
+- Add `docker/php/Dockerfile` extending `php:8.4-cli` with `libpq-dev`, `pdo_pgsql`, and `composer:2`.
+
+Decision & Rationale: Added `docker/php/Dockerfile` so `docker compose up --build` produces a reproducible PHP 8.4 runtime with PostgreSQL 16 support out of the box.
