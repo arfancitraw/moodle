@@ -133,3 +133,23 @@ Options Considered:
 - Defer writing `{"rows":[` until the first `RowOutcome` arrives in Pass 2 (`$onRow` callback), and emit `{"rows":[]}` only after `preview()` / `apply()` returns without throwing.
 
 Decision & Rationale: Chose lazy header emission so missing files, malformed headers, or DB connection failures throw before any bytes are written to STDOUT, keeping STDOUT completely empty on error.
+
+### [DEC-13] Bounded HTTP Preview Payload & Staged Token Lifecycle (Issue #04)
+
+Context / Ambiguity: Returning 200,000 full row objects in a single `/api/imports/preview` JSON response would exceed PHP's 128M memory budget and freeze the browser DOM. Additionally, `/api/imports/apply` needs to prevent accidental double-submission while still allowing `rejects.csv` download after apply.
+
+Options Considered:
+- Buffer all preview rows in PHP memory and delete the staged file immediately on apply.
+- Cap `/api/imports/preview` at `MAX_PREVIEW_ROWS = 5000` (with `truncated: true` and full `summary` counts), sign `import_token` with HMAC-SHA256 bound to file SHA-256, mark the token `applied: true` on apply (`409 Conflict` on replay), and retain the staged file for TTL-based cleanup so `rejects.csv` remains downloadable.
+
+Decision & Rationale: Chose option 2 so large files preview safely within 128M, double-clicks return `409 Conflict`, and `rejects.csv` streams directly from disk for the full file.
+
+### [DEC-14] `rejects.csv` Column Schema (Issue #04)
+
+Context / Ambiguity: The brief asks for a downloadable `rejects.csv` of rows that need fixing without prescribing exact column names.
+
+Options Considered:
+- Export only `line,action,reason,detail`.
+- Export `line,action,reason,error_detail` followed by all 9 original CSV columns (`email,first_name,last_name,course_code,role,starts_at,ends_at,status,source_updated_at`).
+
+Decision & Rationale: Chose option 2 so an administrator can open `rejects.csv`, see both why each row failed and the original values, fix them, and re-upload.

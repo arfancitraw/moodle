@@ -63,3 +63,11 @@ What AI produced: The initial `SyncCommand::runTextImport()` draft collected eve
 How it was noticed: Reviewing memory behavior when a 200,000-row file contains mostly invalid rows under `memory_limit=128M`.
 
 How it was corrected: Streamed rejected row lines directly to STDOUT inside the `$onRow` callback so `--format=text` operates in O(1) memory regardless of rejection count.
+
+Defect 6 — Vite `/api` Proxy Target Mismatch Between Local Host and Docker Compose (Issue #04):
+
+What AI produced: Initial `web/vite.config.ts` had no `/api` proxy and `web/src/api/client.ts` hardcoded `http://localhost:8080`, which works on the host browser only when port 8080 is exposed directly and breaks relative `/api/*` requests inside Docker networks.
+
+How it was noticed: Reviewing `docker-compose.yml` service networking (`web` -> `api:8080`) alongside browser fetch calls.
+
+How it was corrected: Configured `web/vite.config.ts` to proxy `/api` using `VITE_API_PROXY_TARGET` (`http://api:8080` in `docker-compose.yml`, `http://localhost:8080` locally) and defaulted `VITE_API_BASE_URL` to `""`.
