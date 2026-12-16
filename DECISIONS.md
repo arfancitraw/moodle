@@ -113,3 +113,23 @@ Options Considered:
 - Store 16-byte raw `md5` keys mapped to a role bitmask and a packed 64-bit `(line, epoch)` integer in Pass 1, then stream Pass 2 in 1,000-row chunks inside a `pg_advisory_xact_lock(782341902341)` transaction.
 
 Decision & Rationale: Chose compact in-memory Pass 1 indexing + 1,000-row chunked PostgreSQL `VALUES` joins and batched upserts. Verified 200,000 rows complete in ~12s at 48 MB peak memory.
+
+### [DEC-11] CLI Exit Code Convention & Empty CSV JSON Output (Issue #03)
+
+Context / Ambiguity: The specification requires `bin/sync` to handle invalid arguments, missing/malformed files, and DB errors gracefully, and to output `{"rows":[...]}` for `--format=json`, without specifying exact exit codes for row-level rejections vs. process failures or empty header-only CSVs.
+
+Options Considered:
+- Exit non-zero whenever any CSV row is `skip` or `conflict`.
+- Exit `0` when the import/preview completes normally (even if individual rows are `skip` or `conflict`), exit `1` for runtime/file/CSV-header/DB errors, and exit `2` for invalid CLI arguments/usage; emit `{"rows":[]}` for valid header-only CSVs.
+
+Decision & Rationale: Chose option 2 so automated evaluation scripts can reliably parse `--format=json` output on messy files with `skip`/`conflict` rows while distinguishing CLI syntax errors (`2`) from operational failures (`1`).
+
+### [DEC-12] Lazy JSON Streaming Header for Clean STDERR Errors (Issue #03)
+
+Context / Ambiguity: Streaming JSON row-by-row in `--format=json` must never emit partial/broken JSON to STDOUT if an error occurs before Pass 2 begins.
+
+Options Considered:
+- Write `{"rows":[` before calling `ImportService::preview()` / `apply()`.
+- Defer writing `{"rows":[` until the first `RowOutcome` arrives in Pass 2 (`$onRow` callback), and emit `{"rows":[]}` only after `preview()` / `apply()` returns without throwing.
+
+Decision & Rationale: Chose lazy header emission so missing files, malformed headers, or DB connection failures throw before any bytes are written to STDOUT, keeping STDOUT completely empty on error.
