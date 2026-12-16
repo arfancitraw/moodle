@@ -1,0 +1,7 @@
+/vendor/
+/web/node_modules/
+/web/dist/
+.env
+/storage/tmp/
+.phpunit.result.cache
+.DS_Store
